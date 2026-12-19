@@ -1,0 +1,44 @@
+# Dynasty League Manager
+
+A React + Firebase app for live dynasty-league rosters, contracts, salary caps, waivers, trade proposals, and rookie/free-agent auction rooms. Netlify hosts the static app; Firebase Authentication and Cloud Firestore provide sign-in and real-time shared data.
+
+## Run locally
+
+1. Create a Firebase project and register a Web app.
+2. Enable **Authentication → Email/Password** and create a Cloud Firestore database.
+3. Copy `.env.example` to `.env.local` and fill in the Firebase Web app configuration.
+4. Publish `firestore.rules` to the project’s Firestore database.
+5. Run:
+
+   ```sh
+   npm install
+   npm run dev
+   ```
+
+The first user to create a league code becomes its commissioner. The commissioner adds each team and manager email; managers create an account using that email and join with the league code.
+
+## Deploy to Netlify
+
+Connect this repository to Netlify. The checked-in `netlify.toml` runs `npm run build`, publishes `dist`, and routes app paths to the SPA entry point. Add all six `VITE_FIREBASE_*` values from `.env.example` to Netlify’s environment variables and deploy. Firebase web configuration is public client configuration; Firestore rules provide access control.
+
+## Current league behavior
+
+- The active roster limit defaults to 25; IR (3) and Taxi (3) are separate extra slots. Taxi assignments require a rookie.
+- Auction salary is an annual cap charge. Cutting an unexpired player moves the remaining annual charges to dead money.
+- Contract years can be set from 1–5 during auctions and edited by the owner before the season is locked.
+- Rookie auction nominees must be rookies and the current-round pick owner nominates. The pick owner cannot bid and may match the winning salary at a 10% discount. There are three configurable rounds.
+- Free-agent auction tags give the tagging team matching rights. That team cannot bid on that player.
+- Waiver claims use the manager’s entered bid as the one-year salary/FAAB amount and are marked as waiver acquisitions; waiver players do not receive franchise-tag rights.
+- A trade proposal can include players and draft picks. The target manager accepts or declines; a commissioner finalizes accepted trades, and the app checks cap, active roster, IR, and Taxi limits before applying.
+- Rookie order is displayed by Max PF, with playoff teams indicated for tiebreak handling. The commissioner assigns or edits pick ownership.
+- Commissioners can rename teams, override any roster, undo cut-player transactions, clear rosters, edit pick ownership, schedule league dates, and advance seasons.
+
+## Sleeper notes
+
+Enter the league ID and each team’s Sleeper username in Commissioner settings. Roster sync preserves existing contract details and imports untracked players with a $0 placeholder contract for the commissioner to review. Sleeper’s public players endpoint provides search rank, not ADP; the player pool is ordered by search rank and explicitly labeled as such. Drafting a player from the pool removes that player from the available pool.
+
+## Data/security setup
+
+League data is scoped under `leagues/{leagueCode}`. Each manager has a membership document keyed by normalized email. Publish the included Firestore rules before inviting managers. The rules restrict team edits to that team’s owner and league-wide configuration to the commissioner. Auction bidding, waiver claims, trade finalization, and pick-owner changes use Firestore transactions to avoid applying changes against stale data.
+
+This starter does not include Firebase Cloud Functions or a backend scheduler. Scheduled dates are saved and displayed, but a commissioner must manually lock/open the season and draft rooms. Client-side checks and Firestore rules alone cannot enforce every multi-document cap/roster invariant against a modified client; for strict production enforcement, route auction, waiver, trade, season-advance, and roster mutations through trusted server-side functions and enforce deadlines there.

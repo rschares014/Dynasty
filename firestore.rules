@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function member(leagueId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/leagues/$(leagueId)/members/$(request.auth.token.email));
+    }
+
+    function commissioner(leagueId) {
+      return member(leagueId) &&
+        get(/databases/$(database)/documents/leagues/$(leagueId)/members/$(request.auth.token.email)).data.role == 'commissioner';
+    }
+
+    function ownsTeam(leagueId, teamId) {
+      return member(leagueId) &&
+        get(/databases/$(database)/documents/leagues/$(leagueId)/teams/$(teamId)).data.ownerEmail == request.auth.token.email;
+    }
+
+    match /leagues/{leagueId} {
+      allow create: if signedIn() && request.resource.data.commissionerUid == request.auth.uid;
+      allow get: if signedIn();
+      allow list: if member(leagueId);
+      allow update, delete: if commissioner(leagueId);
+
+      match /members/{email} {
+        allow read: if member(leagueId);
+        allow create, update, delete: if commissioner(leagueId) ||
+          (signedIn() && email == request.auth.token.email &&
+           request.resource.data.role == 'commissioner' &&
+           get(/databases/$(database)/documents/leagues/$(leagueId)).data.commissionerUid == request.auth.uid);
+      }
+
+      match /teams/{teamId} {
+        allow read: if member(leagueId);
+        allow create: if commissioner(leagueId);
+        allow update: if commissioner(leagueId) ||
+          (ownsTeam(leagueId, teamId) &&
+           request.resource.data.ownerEmail == resource.data.ownerEmail &&
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'deadContracts']));
+        allow delete: if commissioner(leagueId);
+      }
+
+      match /pool/{playerId} {
+        allow read: if member(leagueId);
+        allow create, update: if commissioner(leagueId);
+        allow delete: if member(leagueId);
+      }
+
+      match /draft/{draftId} {
+        allow read: if member(leagueId);
+        allow create, delete: if commissioner(leagueId);
+        allow update: if commissioner(leagueId) ||
+          (member(leagueId) &&
+           request.resource.data.lastActorEmail == request.auth.token.email &&
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail']));
+      }
+
+      match /trades/{tradeId} {
+        allow read: if member(leagueId);
+        allow create: if member(leagueId) &&
+          request.resource.data.proposerEmail == request.auth.token.email;
+        allow update: if commissioner(leagueId) ||
+          (member(leagueId) &&
+           resource.data.targetEmail == request.auth.token.email &&
+           resource.data.status == 'pending' &&
+           request.resource.data.status in ['accepted', 'declined'] &&
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
+        allow delete: if commissioner(leagueId);
+      }
+
+      match /watchlists/{email} {
+        allow read, write: if signedIn() &&
+          (email == request.auth.token.email || commissioner(leagueId));
+      }
+    }
+  }
+}

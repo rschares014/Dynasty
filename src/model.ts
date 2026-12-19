@@ -1,0 +1,139 @@
+export type Position = "QB" | "RB" | "WR" | "TE" | "DEF" | "K";
+export type PlayerStatus = "active" | "IR" | "Taxi" | "cut";
+export type Acquisition = "auction" | "rookie" | "waiver" | "sleeper";
+
+export interface Player {
+  id: string;
+  name: string;
+  position: Position;
+  nflTeam: string;
+  salary: number;
+  yearsRemaining: number;
+  contractEndSeason: number;
+  status: PlayerStatus;
+  acquisition: Acquisition;
+  rookie: boolean;
+  tagged?: boolean;
+  tagEligible?: boolean;
+}
+
+export interface DeadContract {
+  playerId: string;
+  playerName: string;
+  position: Position;
+  nflTeam: string;
+  salary: number;
+  endSeason: number;
+  yearsRemaining: number;
+  acquisition: Acquisition;
+  rookie: boolean;
+  tagEligible?: boolean;
+  tagged?: boolean;
+}
+
+export interface DraftPick {
+  season: number;
+  round: number;
+  originalTeamId: string;
+  ownerTeamId: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  ownerEmail: string;
+  sleeperUsername?: string;
+  players: Player[];
+  deadContracts: DeadContract[];
+  picks: DraftPick[];
+  maxPF: number;
+  isPlayoffTeam: boolean;
+}
+
+export interface League {
+  id: string;
+  name: string;
+  commissionerUid: string;
+  season: number;
+  seasonStarted: boolean;
+  salaryCap: number;
+  rosterLimit: number;
+  irLimit: number;
+  taxiLimit: number;
+  bidIncrement: number;
+  matchHours: number;
+  sleeperLeagueId: string;
+  contractLockAt: string;
+  freeAgentDraftAt: string;
+  rookieDraftAt: string;
+}
+
+export interface PoolPlayer {
+  id: string;
+  name: string;
+  position: Position;
+  nflTeam: string;
+  adp: number;
+  rookie: boolean;
+  matchTeamId?: string;
+}
+
+export interface Bid {
+  teamId: string;
+  amount: number;
+  email: string;
+  at: number;
+  years?: number;
+}
+
+export interface Auction {
+  kind: "freeAgent" | "rookie";
+  status: "idle" | "bidding" | "matching";
+  player: PoolPlayer;
+  bids: Bid[];
+  topBid: Bid;
+  matchTeamId?: string;
+  matchingTeamId?: string;
+  matchDeadline?: number;
+  rookiePickOwnerId?: string;
+}
+
+export interface DraftState {
+  freeAgentOpen: boolean;
+  rookieOpen: boolean;
+  rookieComplete?: boolean;
+  round: number;
+  auction: Auction | null;
+  lastActorEmail?: string;
+}
+
+export interface Trade {
+  id: string;
+  proposerTeamId: string;
+  targetTeamId: string;
+  proposerEmail: string;
+  targetEmail: string;
+  givePlayerIds: string[];
+  receivePlayerIds: string[];
+  givePickIndexes: number[];
+  receivePickIndexes: number[];
+  status: "pending" | "accepted" | "declined" | "completed";
+  createdAt: number;
+}
+
+export const capUsed = (team: Team, season: number) =>
+  team.players
+    .filter((player) => player.status !== "cut")
+    .reduce((sum, player) => sum + player.salary, 0) +
+  team.deadContracts
+    .filter((contract) => contract.endSeason >= season)
+    .reduce((sum, contract) => sum + contract.salary, 0);
+
+export const activeRosterCount = (team: Team) =>
+  team.players.filter((player) => player.status === "active").length;
+
+export const hasRoomForPlayer = (team: Team, league: League) =>
+  activeRosterCount(team) < league.rosterLimit;
+
+export const positionLabel = (position: Position) =>
+  position === "DEF" ? "DEF" : position;
