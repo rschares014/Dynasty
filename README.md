@@ -1,3 +1,6 @@
+# Dynasty
+Salary cap dynasty fantasy football league tracker and manager
+
 # Dynasty League Manager
 
 A React + Firebase app for live dynasty-league rosters, contracts, salary caps, waivers, trade proposals, and rookie/free-agent auction rooms. Netlify hosts the static app; Firebase Authentication and Cloud Firestore provide sign-in and real-time shared data.
