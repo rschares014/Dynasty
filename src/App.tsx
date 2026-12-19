@@ -67,10 +67,11 @@ export function App() {
     }
     let active = true;
     const root = doc(db, "leagues", leagueCode(leagueId));
+    const memberRef = doc(db, "leagues", leagueCode(leagueId), "members", email);
     Promise.all([
       getDoc(root),
-      getDoc(doc(db, "leagues", leagueCode(leagueId), "members", email)),
-    ]).then(([leagueSnap, memberSnap]) => {
+      getDoc(memberRef),
+    ]).then(async ([leagueSnap, memberSnap]) => {
       if (!active) return;
       if (!leagueSnap.exists()) {
         setError("League code not found.");
@@ -80,8 +81,14 @@ export function App() {
         setError("Your email has not been added to this league yet. Ask the commissioner to invite you.");
         return;
       }
-      setLeague({ id: leagueSnap.id, ...leagueSnap.data() } as League);
-      setMember(memberSnap.data() as Member);
+      const leagueData = leagueSnap.data();
+      const memberData = memberSnap.data() as Member;
+      if (leagueData.commissionerUid === user.uid && memberData.role !== "commissioner") {
+        await updateDoc(memberRef, { role: "commissioner" });
+        memberData.role = "commissioner";
+      }
+      setLeague({ id: leagueSnap.id, ...leagueData } as League);
+      setMember(memberData);
       setError("");
     }).catch((cause: unknown) => active && setError(errorText(cause)));
     return () => { active = false; };
@@ -617,8 +624,13 @@ function Commissioner({ league, teams, user, run, setNotice }: { league: League;
     const normalizedEmail = emailKey(ownerEmail);
     const teamId = idOf(`${teamName}-${normalizedEmail.split("@")[0]}`);
     const team: Team = { id: teamId, name: teamName.trim(), ownerEmail: normalizedEmail, sleeperUsername: sleeperUsername.trim(), players: [], deadContracts: [], picks: [], maxPF: 0, isPlayoffTeam: false };
-    await setDoc(doc(database, "leagues", league.id, "teams", teamId), team);
-    await setDoc(doc(database, "leagues", league.id, "members", normalizedEmail), { email: normalizedEmail, role: "owner" });
+    const memberRef = doc(database, "leagues", league.id, "members", normalizedEmail);
+    const existingMember = await getDoc(memberRef);
+    const role = existingMember.exists() && existingMember.data().role === "commissioner" ? "commissioner" : "owner";
+    const batch = writeBatch(database);
+    batch.set(doc(database, "leagues", league.id, "teams", teamId), team);
+    batch.set(memberRef, { email: normalizedEmail, role });
+    await batch.commit();
     setTeamName(""); setOwnerEmail(""); setSleeperUsername("");
   }, "Team created and manager invited. The manager must register with this email.");
   const removeTeam = (team: Team) => {
