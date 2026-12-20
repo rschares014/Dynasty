@@ -20,6 +20,35 @@ service cloud.firestore {
         get(/databases/$(database)/documents/leagues/$(leagueId)/teams/$(teamId)).data.ownerEmail == request.auth.token.email;
     }
 
+    function validDraftAward(leagueId) {
+      let auction = resource.data.get('auction', null);
+      let oldAwards = resource.data.get('awardedPlayers', []);
+      let newAwards = request.resource.data.get('awardedPlayers', []);
+      let winnerTeamId = auction.get('matchDecision', '') == 'matched'
+        ? auction.get('matchingTeamId', '')
+        : auction.topBid.teamId;
+      let award = newAwards[newAwards.size() - 1];
+      let teamPath = /databases/$(database)/documents/leagues/$(leagueId)/teams/$(winnerTeamId);
+      let poolPath = /databases/$(database)/documents/leagues/$(leagueId)/pool/$(auction.player.id);
+      return auction is map &&
+        auction.status == 'matching' &&
+        request.resource.data.auction == null &&
+        newAwards.size() == oldAwards.size() + 1 &&
+        newAwards.hasAll(oldAwards) &&
+        award.teamId == winnerTeamId &&
+        award.player.id == auction.player.id &&
+        (
+          (auction.kind == 'rookie' &&
+            request.resource.data.get('currentPickIndex', 0) == resource.data.get('currentPickIndex', 0) + 1 &&
+            resource.data.get('pickOrder', [])[resource.data.get('currentPickIndex', 0)] == auction.rookiePickOwnerId) ||
+          (auction.kind == 'freeAgent' &&
+            request.resource.data.get('currentPickIndex', 0) == resource.data.get('currentPickIndex', 0))
+        ) &&
+        exists(poolPath) &&
+        !existsAfter(poolPath) &&
+        getAfter(teamPath).data.players.size() == get(teamPath).data.players.size() + 1;
+    }
+
     match /leagues/{leagueId} {
       allow create: if signedIn() && request.resource.data.commissionerUid == request.auth.uid;
       allow get: if signedIn();
@@ -56,7 +85,11 @@ service cloud.firestore {
         allow update: if commissioner(leagueId) ||
           (member(leagueId) &&
            request.resource.data.lastActorEmail == request.auth.token.email &&
-           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail']));
+           (
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail']) ||
+             (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail', 'awardedPlayers', 'currentPickIndex']) &&
+              validDraftAward(leagueId))
+           ));
       }
 
       match /trades/{tradeId} {

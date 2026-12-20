@@ -52,6 +52,11 @@ export interface Team {
   deadContracts: DeadContract[];
   picks: DraftPick[];
   maxPF: number;
+  sleeperWins?: number;
+  sleeperLosses?: number;
+  sleeperTies?: number;
+  sleeperPointsFor?: number;
+  sleeperPointsAgainst?: number;
   isPlayoffTeam: boolean;
 }
 
@@ -71,6 +76,7 @@ export interface League {
   sleeperLeagueId: string;
   sleeperDraftOrder?: Record<string, number>;
   sleeperDraftOrderType?: "linear" | "snake";
+  sleeperScoringSettings?: Record<string, number>;
   sleeperProjectionSeason?: string;
   sleeperProjectionWeek?: number;
   sleeperProjectionSeasonType?: string;
