@@ -24,10 +24,22 @@ import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
 type Tab = "overview" | "team" | "draft" | "market" | "trades" | "commissioner";
 type Member = { role: "owner" | "commissioner"; email: string };
+type SleeperPlayerData = {
+  full_name?: string;
+  first_name?: string;
+  last_name?: string;
+  position?: string;
+  team?: string;
+  search_rank?: number;
+  years_exp?: number;
+  status?: string;
+};
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null };
 const leagueCode = (value: string) => value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20);
 const emailKey = (email: string) => email.trim().toLowerCase();
+const sleeperPlayerName = (player: SleeperPlayerData) =>
+  player.full_name?.trim() || [player.first_name, player.last_name].filter(Boolean).join(" ").trim();
 const money = (amount: number) => `$${amount.toLocaleString()}`;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
@@ -666,13 +678,14 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
       if (!csvRows.length) throw new Error("Choose and load a contract CSV first.");
       const response = await fetch("https://api.sleeper.app/v1/players/nfl");
       if (!response.ok) throw new Error(`Sleeper player request failed (${response.status}).`);
-      const source = await response.json() as Record<string, { full_name?: string; position?: string; team?: string; years_exp?: number }>;
+      const source = await response.json() as Record<string, SleeperPlayerData>;
       const records = Object.entries(source).flatMap(([id, player]) => {
         const position = player.position === "DEF" ? "DEF" : player.position;
-        if (!player.full_name || !positions.includes(position as typeof positions[number])) return [];
+        const name = sleeperPlayerName(player);
+        if (!name || !positions.includes(position as typeof positions[number])) return [];
         return [{
           id,
-          name: player.full_name,
+          name,
           position: position as SleeperMatchRecord["position"],
           nflTeam: player.team ?? "",
           rookie: player.years_exp === 0,
@@ -799,18 +812,19 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
     try {
       const response = await fetch(`https://api.sleeper.app/v1/players/nfl`);
       if (!response.ok) throw new Error(`Sleeper player request failed (${response.status}).`);
-      const source = await response.json() as Record<string, { full_name?: string; first_name?: string; last_name?: string; position?: string; team?: string; search_rank?: number; years_exp?: number; status?: string }>;
+      const source = await response.json() as Record<string, SleeperPlayerData>;
       const players = Object.entries(source).flatMap(([id, player]) => {
         const pos = player.position === "DEF" ? "DEF" : player.position;
+        const name = sleeperPlayerName(player);
         const rookie = player.years_exp === 0;
-        if (!positions.includes(pos as typeof positions[number]) || player.status === "Inactive" || !player.full_name) return [];
+        if (!positions.includes(pos as typeof positions[number]) || player.status === "Inactive" || !name) return [];
         const adp = Number(player.search_rank ?? 99999);
-        if (adp > 5000 && !rookie) return [];
-        return [{ id, name: player.full_name || `${player.first_name ?? ""} ${player.last_name ?? ""}`.trim(), position: pos as PoolPlayer["position"], nflTeam: player.team ?? "", adp, rookie }];
+        if (adp > 5000 && !rookie && pos !== "DEF") return [];
+        return [{ id, name, position: pos as PoolPlayer["position"], nflTeam: player.team ?? "", adp, rookie }];
       }).sort((a, b) => a.adp - b.adp);
       const rankedPlayers = players.filter((player) => player.adp <= 5000).slice(0, 2000);
       const rankedIds = new Set(rankedPlayers.map((player) => player.id));
-      const selectedPlayers = [...rankedPlayers, ...players.filter((player) => player.rookie && !rankedIds.has(player.id))];
+      const selectedPlayers = [...rankedPlayers, ...players.filter((player) => (player.rookie || player.position === "DEF") && !rankedIds.has(player.id))];
       const rosteredIds = new Set(teams.flatMap((team) => team.players.map((player) => player.id)));
       const availablePlayers = selectedPlayers.filter((player) => !rosteredIds.has(player.id));
       const ref = collection(database, "leagues", league.id, "pool");
@@ -848,7 +862,7 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
       if (!usersResponse.ok || !rostersResponse.ok || !poolResponse.ok) throw new Error("Sleeper roster sync failed. Check the league ID and try again.");
       const users = await usersResponse.json() as { user_id: string; username?: string; display_name?: string; metadata?: { team_name?: string } }[];
       const rosters = await rostersResponse.json() as { owner_id: string; players?: string[]; reserve?: string[]; taxi?: string[] }[];
-      const source = await poolResponse.json() as Record<string, { full_name?: string; position?: string; team?: string; years_exp?: number }>;
+      const source = await poolResponse.json() as Record<string, SleeperPlayerData>;
       const batch = writeBatch(database);
       const rosteredPlayerIds = new Set<string>();
       for (const team of teams) {
@@ -865,9 +879,10 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
           if (current) return [{ ...current, status: sleeperStatus(id, current.rookie) }];
           const sleeperPlayer = source[id];
           const pos = sleeperPlayer?.position === "DEF" ? "DEF" : sleeperPlayer?.position;
-          if (!sleeperPlayer?.full_name || !positions.includes(pos as typeof positions[number])) return [];
+          const name = sleeperPlayer ? sleeperPlayerName(sleeperPlayer) : "";
+          if (!name || !positions.includes(pos as typeof positions[number])) return [];
           const rookie = sleeperPlayer.years_exp === 0;
-          return [{ id, name: sleeperPlayer.full_name, position: pos as Player["position"], nflTeam: sleeperPlayer.team ?? "", salary: 0, yearsRemaining: 1, contractEndSeason: league.season, status: sleeperStatus(id, rookie), acquisition: "sleeper", rookie, tagEligible: false }];
+          return [{ id, name, position: pos as Player["position"], nflTeam: sleeperPlayer.team ?? "", salary: 0, yearsRemaining: 1, contractEndSeason: league.season, status: sleeperStatus(id, rookie), acquisition: "sleeper", rookie, tagEligible: false }];
         });
         const removedContracts = team.players
           .filter((player) => !ids.includes(player.id) && player.contractEndSeason >= league.season)
