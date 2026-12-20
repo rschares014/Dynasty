@@ -75,6 +75,7 @@ type SleeperTransaction = {
 };
 type ProjectionScoring = "ppr" | "halfPpr" | "standard";
 type PoolSort = "adp" | ProjectionScoring;
+const sleeperPoolDataVersion = 2;
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null, pickOrder: [], currentPickIndex: 0, awardedPlayers: [] };
@@ -625,7 +626,8 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
   const [filter, setFilter] = useState<"all" | "rookie" | "watchlist">("all");
   const [poolSort, setPoolSort] = useState<PoolSort>("adp");
   const [waiverBid, setWaiverBid] = useState(1);
-  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season);
+  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
+    league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
   const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
   const pointsSort = poolSort === "adp" ? "ppr" : poolSort;
   const availablePlayers = useMemo(() => pool.filter((player) => marketPositions.includes(player.position)), [pool]);
@@ -689,7 +691,8 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   const [poolSort, setPoolSort] = useState<"adp" | ProjectionScoring>("adp");
   const [clock, setClock] = useState(Date.now());
   const auction = draft.auction;
-  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season);
+  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
+    league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
   const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
   const decision = (auction as (Auction & { matchDecision?: string; matchOffer?: number; matchYears?: number }) | null);
   useEffect(() => {
@@ -1243,6 +1246,8 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
   const [csvBusy, setCsvBusy] = useState(false);
   const [autoSyncLastCheckedAt, setAutoSyncLastCheckedAt] = useState<number | null>(null);
   const autoSyncInProgress = useRef(false);
+  const poolRefreshInProgress = useRef(false);
+  const autoPoolRefreshSeason = useRef<string | null>(null);
   const lastRosterSnapshot = useRef<string | null>(null);
   const lastTradedPicksSnapshot = useRef<string | null>(null);
   const lastLeagueSettingsSnapshot = useRef<string | null>(null);
@@ -1467,6 +1472,8 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
   }, "Team details updated.");
   const refreshPool = async (targetSeason = league.season) => {
     if (!sleeperId.trim()) throw new Error("Set a Sleeper league ID first.");
+    if (poolRefreshInProgress.current) throw new Error("A player pool refresh is already running.");
+    poolRefreshInProgress.current = true;
     setSyncing(true);
     try {
       const projectionSeason = String(targetSeason);
@@ -1548,12 +1555,26 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       await updateDoc(doc(database, "leagues", league.id), {
         sleeperLeagueId: sleeperId,
         sleeperProjectionSeason: projectionSeason,
+        sleeperProjectionDataVersion: sleeperPoolDataVersion,
         sleeperProjectionPointsAvailable: seasonTotals.size > 0,
         sleeperProjectionSeasonType: projectionSeasonType,
       });
       setNotice(`Imported ${refreshed.length.toLocaleString()} players and ${projectionSeason} season data from Sleeper.`);
-    } finally { setSyncing(false); }
+    } finally {
+      poolRefreshInProgress.current = false;
+      setSyncing(false);
+    }
   };
+  useEffect(() => {
+    const seasonKey = `${league.id}:${league.season}`;
+    const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
+      league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
+    if (!sleeperId.trim() || sleeperId.trim() !== league.sleeperLeagueId.trim() ||
+      !teams.length || hasCurrentSeasonData ||
+      poolRefreshInProgress.current || autoPoolRefreshSeason.current === seasonKey) return;
+    autoPoolRefreshSeason.current = seasonKey;
+    void run(refreshPool, `Player pool refreshed for season ${league.season}.`);
+  }, [league.id, league.season, league.sleeperLeagueId, league.sleeperProjectionSeason, league.sleeperProjectionDataVersion, sleeperId, teams.length]);
   const syncRosters = async (targetSleeperId = sleeperId, notify = true) => {
     const activeSleeperId = targetSleeperId.trim();
     if (!activeSleeperId) throw new Error("Set a Sleeper league ID first.");
@@ -1850,6 +1871,10 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
   };
   const lockSeason = () => void run(async () => { await updateDoc(doc(database, "leagues", league.id), { seasonStarted: true }); }, "Contracts are now locked for this season.");
   const advanceSeason = () => {
+    if (poolRefreshInProgress.current) {
+      setError("Wait for the player pool refresh to finish before advancing the season.");
+      return;
+    }
     if (!window.confirm(`Advance to season ${league.season + 1}? Expired contracts will leave rosters and eligible tagged players will be added to the draft pool.`)) return;
     void run(async () => {
       const expired: PoolPlayer[] = [];

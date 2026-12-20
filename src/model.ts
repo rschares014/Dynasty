@@ -79,6 +79,7 @@ export interface League {
   sleeperDraftOrderType?: "linear" | "snake";
   sleeperScoringSettings?: Record<string, number>;
   sleeperProjectionSeason?: string;
+  sleeperProjectionDataVersion?: number;
   sleeperProjectionPointsAvailable?: boolean;
   sleeperProjectionWeek?: number;
   sleeperProjectionSeasonType?: string;
