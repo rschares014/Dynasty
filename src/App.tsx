@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Dispatch, FormEvent, SetStateAction } from "react";
 import {
   addDoc, collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, runTransaction,
   setDoc, updateDoc, writeBatch,
@@ -35,10 +35,35 @@ type SleeperPlayerData = {
   status?: string;
 };
 type SleeperProjectionData = { pts_ppr?: number; pts_half_ppr?: number; pts_std?: number };
+type SleeperLeagueUser = { user_id: string; username?: string };
+type SleeperLeagueRoster = { roster_id: number; owner_id: string };
+type SleeperDraft = {
+  season: string;
+  status?: string;
+  type?: string;
+  draft_order?: Record<string, number> | null;
+  slot_to_roster_id?: Record<string, number> | null;
+  settings?: { order_type?: string };
+};
+type SleeperTradedPick = {
+  season: string;
+  round: number;
+  roster_id: number;
+  owner_id: number;
+};
+type SleeperTransaction = {
+  type: string;
+  status: string;
+  created: number;
+  adds?: Record<string, number | null> | null;
+  settings?: { waiver_bid?: number | null };
+};
 type ProjectionScoring = "ppr" | "halfPpr" | "standard";
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null, pickOrder: [], currentPickIndex: 0, awardedPlayers: [] };
+const sleeperPlayerCacheTtl = 6 * 60 * 60 * 1000;
+let sleeperPlayerCache: { expiresAt: number; players: Record<string, SleeperPlayerData> } | null = null;
 const leagueCode = (value: string) => value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20);
 const emailKey = (email: string) => email.trim().toLowerCase();
 const sleeperPlayerName = (player: SleeperPlayerData) =>
@@ -47,17 +72,40 @@ const money = (amount: number) => `$${amount.toLocaleString()}`;
 const capChangeText = (change: number) => `${change > 0 ? "+" : change < 0 ? "-" : ""}${money(Math.abs(change))}`;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
-const rookieDraftOrder = (teams: Team[], season: number, round: number) => [
-  ...teams.filter((team) => !team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
-  ...teams.filter((team) => team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
-].filter((team) => team.picks.some((pick) =>
-  pick.season === season && pick.round === round && pick.ownerTeamId === team.id,
-)).map((team) => team.id);
+const rookieDraftOrder = (teams: Team[], season: number, round: number, league: League) => {
+  const fallbackOrder = [
+    ...teams.filter((team) => !team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
+    ...teams.filter((team) => team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
+  ];
+  const hasSleeperOrder = teams.some((team) => league.sleeperDraftOrder?.[team.id] !== undefined);
+  const originalTeams = hasSleeperOrder
+    ? [...teams].sort((a, b) =>
+      (league.sleeperDraftOrder?.[a.id] ?? Number.MAX_SAFE_INTEGER) -
+        (league.sleeperDraftOrder?.[b.id] ?? Number.MAX_SAFE_INTEGER) ||
+      a.id.localeCompare(b.id),
+    )
+    : fallbackOrder;
+  if (hasSleeperOrder && league.sleeperDraftOrderType === "snake" && round % 2 === 0) originalTeams.reverse();
+  return originalTeams.flatMap((originalTeam) => {
+    const pick = teams.flatMap((team) => team.picks).find((item) =>
+      item.season === season && item.round === round && item.originalTeamId === originalTeam.id,
+    );
+    return pick ? [pick.ownerTeamId] : [];
+  });
+};
 const maxAnnualSalary = (team: Team, league: League, term: number) => {
   const years = Number.isFinite(term) ? Math.floor(Math.max(1, Math.min(5, term))) : 1;
   return Math.max(0, Math.min(...Array.from({ length: years }, (_, offset) =>
     league.salaryCap - capUsed(team, league.season + offset),
   )));
+};
+const fetchSleeperPlayers = async () => {
+  if (sleeperPlayerCache && sleeperPlayerCache.expiresAt > Date.now()) return sleeperPlayerCache.players;
+  const response = await fetch("https://api.sleeper.app/v1/players/nfl");
+  if (!response.ok) throw new Error(`Sleeper player lookup failed (${response.status}).`);
+  const players = await response.json() as Record<string, SleeperPlayerData>;
+  sleeperPlayerCache = { expiresAt: Date.now() + sleeperPlayerCacheTtl, players };
+  return players;
 };
 
 function useAuthUser() {
@@ -80,12 +128,14 @@ export function App() {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [watchlist, setWatchlist] = useState<Record<string, string>>({});
   const [tab, setTab] = useState<Tab>("overview");
+  const [commissionerMode, setCommissionerMode] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
   const email = emailKey(user?.email ?? "");
-  const commissioner = member?.role === "commissioner";
+  const isCommissioner = member?.role === "commissioner";
+  const commissioner = isCommissioner && commissionerMode;
   const myTeam = teams.find((team) => emailKey(team.ownerEmail) === email) ?? null;
   const code = league?.id ?? leagueId;
 
@@ -221,14 +271,14 @@ export function App() {
         </div>
       </aside>
       <main className="main-content">
-        <header className="topbar"><div><p className="eyebrow">SEASON {league.season}</p><h1>{nav.find((item) => item.id === tab)?.label}</h1></div><div className="topbar-right"><span className="live-status"><i /> Live league data</span>{commissioner && <span className="role-pill"><Crown size={13} /> Commissioner</span>}</div></header>
+        <header className="topbar"><div><p className="eyebrow">SEASON {league.season}</p><h1>{nav.find((item) => item.id === tab)?.label}</h1></div><div className="topbar-right"><span className="live-status"><i /> Live league data</span>{commissioner && <span className="role-pill"><Crown size={13} /> Commissioner</span>}{isCommissioner && <button type="button" className="quiet-button commissioner-mode-toggle" aria-label={commissionerMode ? "Exit commissioner mode" : "Enter commissioner mode"} aria-pressed={commissionerMode} onClick={() => { const nextMode = !commissionerMode; setCommissionerMode(nextMode); if (!nextMode && tab === "commissioner") setTab("overview"); }}>{commissionerMode ? <Shield size={14} /> : <Crown size={14} />}{commissionerMode ? "Exit commissioner mode" : "Enter commissioner mode"}</button>}</div></header>
         {(error || notice) && <div className={error ? "banner error-banner" : "banner success-banner"}>{error || notice}<button onClick={() => { setError(""); setNotice(""); }}><X size={15} /></button></div>}
         {tab === "overview" && <Overview league={league} teams={teams} myTeam={myTeam} draft={draft} setTab={setTab} />}
         {tab === "team" && <TeamView league={league} team={myTeam} commissioner={commissioner} run={run} />}
         {tab === "draft" && <DraftRoom league={league} teams={teams} pool={pool} draft={draft} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
         {tab === "market" && <Market league={league} pool={pool} team={myTeam} email={email} watchlist={watchlist} run={run} />}
         {tab === "trades" && <TradesView league={league} teams={teams} trades={trades} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
-        {tab === "commissioner" && commissioner && <Commissioner league={league} teams={teams} user={user} isCommissioner={commissioner} run={run} setNotice={setNotice} />}
+        {isCommissioner && <Commissioner league={league} teams={teams} draft={draft} user={user} isCommissioner={isCommissioner} visible={commissioner && tab === "commissioner"} run={run} setNotice={setNotice} setError={setError} />}
         <footer className="footnote"><span>Dynasty League Manager</span><span>Changes sync live across your league</span></footer>
       </main>
     </div>
@@ -413,7 +463,7 @@ function TeamView({ league, team, commissioner, run }: { league: League; team: T
           : player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted
             ? "Tag rights are available for eligible one-year contracts before the season starts"
             : isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag";
-        return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{isTaggedThisSeason && <span className="tag-pill">TAGGED</span>}{player.waiverTagged && <span className="waiver-tag-pill">WAIVER TAG</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={league.seasonStarted && !commissioner} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag"} disabled={tagDisabled} title={tagTitle} onClick={() => tag(player)}><Crown size={14} /></button><button title="Cut player" onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>;
+        return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{isTaggedThisSeason && <span className="tag-pill">TAGGED</span>}{player.waiverTagged && <span className="waiver-tag-pill">WAIVER TAG</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={league.seasonStarted && !commissioner} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag"} disabled={tagDisabled} title={tagTitle} onClick={() => tag(player)}><Crown size={14} /></button><button title="Cut player" onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>;
       })}
       {!players.length && <tr><td colSpan={8}><EmptyState title="No players on this roster" text="Players acquired through drafts or waivers appear here." /></td></tr>}
     </tbody></table></div></section>
@@ -479,7 +529,7 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
     });
   }, `${player.name} claimed on a one-year waiver contract.`);
   return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{pool.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{positions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select></div>
-    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>Sleeper rank*</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill">ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{player.adp || "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
+    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>Sleeper rank*</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{player.adp || "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
     {!filtered.length && <tr><td colSpan={6}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*Sleeper’s player search rank is used as the available rank; it is not Sleeper ADP. Waiver claims use your bid as the one-year salary and do not include franchise-tag rights.</p></section></div>;
 }
 
@@ -498,7 +548,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [auction?.biddingDeadline, auction?.matchDeadline]);
-  const roundPickOrder = draft.pickOrder?.length ? draft.pickOrder : rookieDraftOrder(teams, league.season, draft.round);
+  const roundPickOrder = draft.pickOrder?.length ? draft.pickOrder : rookieDraftOrder(teams, league.season, draft.round, league);
   const currentPickIndex = draft.currentPickIndex ?? 0;
   const expectedPickerId = roundPickOrder[currentPickIndex];
   const ownPick = !!myTeam && expectedPickerId === myTeam.id;
@@ -519,10 +569,12 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
       const player = { id: playerSnap.id, ...playerSnap.data() } as PoolPlayer;
       if (currentDraft.auction) throw new Error("Another player is already on the block.");
       if (!hasRoomForPlayer(currentTeam, league)) throw new Error("Your active roster is full.");
-      const pickOrder = currentDraft.pickOrder?.length ? currentDraft.pickOrder : rookieDraftOrder(teams, league.season, currentDraft.round);
+      const pickOrder = currentDraft.pickOrder?.length ? currentDraft.pickOrder : rookieDraftOrder(teams, league.season, currentDraft.round, league);
       const pickIndex = currentDraft.currentPickIndex ?? 0;
       if (kind === "rookie" && pickOrder[pickIndex] !== currentTeam.id) throw new Error(`It is ${teams.find((item) => item.id === pickOrder[pickIndex])?.name ?? "another team's"} turn to nominate.`);
-      if (kind === "rookie" && !player.rookie) throw new Error("Only rookie players are eligible.");
+      if (kind === "rookie" && (!player.rookie || player.position === "DB")) {
+        throw new Error("Only non-DB rookies are eligible for the rookie draft.");
+      }
       if (kind === "freeAgent" && !currentDraft.freeAgentOpen) throw new Error("The free agent draft is closed.");
       if (kind === "rookie" && !currentDraft.rookieOpen) throw new Error("The rookie draft is closed.");
       transaction.set(draftRef, {
@@ -531,7 +583,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
         auction: {
           kind, status: "bidding", player, bids: [],
           topBid: { teamId: currentTeam.id, amount: 0, email, at: Date.now() },
-          biddingDeadline: Date.now() + 10_000,
+          biddingDeadline: Date.now() + 20_000,
           ...(player.matchTeamId ? { matchTeamId: player.matchTeamId } : {}),
           ...(kind === "rookie" ? { rookiePickOwnerId: currentTeam.id } : {}),
         },
@@ -691,7 +743,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
     if (!db) return;
     if (kind === "freeAgent" && isOpen && !draft.rookieComplete) throw new Error("Complete the rookie draft before opening free agency.");
     if (kind === "rookie" && isOpen && draft.rookieComplete) throw new Error("The rookie draft is already marked complete.");
-    const pickOrder = rookieDraftOrder(teams, league.season, draft.round);
+    const pickOrder = rookieDraftOrder(teams, league.season, draft.round, league);
     const sameOrder = pickOrder.length === (draft.pickOrder?.length ?? 0) &&
       pickOrder.every((teamId, index) => teamId === draft.pickOrder?.[index]);
     await setDoc(doc(db, "leagues", league.id, "draft", "current"), {
@@ -716,7 +768,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
     if (currentPickIndex < roundPickOrder.length) throw new Error("Every pick in this round must be awarded before advancing.");
     await updateDoc(doc(db, "leagues", league.id, "draft", "current"), {
       round: nextRound,
-      pickOrder: rookieDraftOrder(teams, league.season, nextRound),
+      pickOrder: rookieDraftOrder(teams, league.season, nextRound, league),
       currentPickIndex: 0,
       lastActorEmail: email,
     });
@@ -812,7 +864,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
   const nominationPlayers = useMemo(() => {
     const search = playerSearch.trim().toLowerCase();
     return pool
-      .filter((player) => !draft.rookieOpen || player.rookie)
+      .filter((player) => !draft.rookieOpen || (player.rookie && player.position !== "DB"))
       .filter((player) => !search || `${player.name} ${player.position} ${player.nflTeam}`.toLowerCase().includes(search))
       .sort((a, b) => {
         if (poolSort === "adp") return a.adp - b.adp || a.name.localeCompare(b.name);
@@ -828,6 +880,12 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
   const teamName = (teamId: string) => teams.find((team) => team.id === teamId)?.name ?? "Unknown team";
   const stepAmount = Math.ceil(Math.max(league.bidIncrement, bidStep) / bidStep) * bidStep;
   const bidMinimum = (auction?.topBid.amount ?? 0) + stepAmount;
+  const selectBidStep = (step: number) => {
+    const topBid = auction?.topBid.amount ?? 0;
+    const minimum = topBid + Math.ceil(Math.max(league.bidIncrement, step) / step) * step;
+    setBidStep(step);
+    setAmount((current) => current >= minimum && (current - topBid) % step === 0 ? current : minimum);
+  };
   useEffect(() => {
     if (auction?.status === "bidding" && amount < bidMinimum) setAmount(bidMinimum);
   }, [auction?.status, bidMinimum, amount]);
@@ -860,14 +918,14 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
       <div><span>Max bid · {years}-year term</span><strong>{myTeam ? money(annualMaxBid) : "—"}</strong><small>Annual salary, limited by future cap</small></div>
       <div><span>Your next rookie pick</span><strong>{myTeam ? myNextPick ? `Round ${myNextPick.round}` : "No picks remaining" : "—"}</strong><small>{draft.rookieOpen ? `Round ${draft.round}: ${expectedPickerId ? teamName(expectedPickerId) : "round complete"} is on the clock` : "Rookie draft order"}</small></div>
     </div>
-    {auction ? <section className="auction-card"><div className="auction-heading"><div><p className="eyebrow">{auction.kind === "rookie" ? "ROOKIE AUCTION" : "FREE AGENT AUCTION"} · {auction.status.toUpperCase()}</p><h3>{auction.player.name}</h3><span>{auction.player.position} · {auction.player.nflTeam || "NFL team not listed"}{auction.player.rookie && " · Rookie"}</span></div><div className="auction-price"><span>{decision?.matchDecision === "matched" ? "MATCHED AT" : auction.bids.length ? "TOP BID" : "OPENING BID"}</span><strong>{money(decision?.matchOffer ?? auction.topBid.amount)}</strong><small>{auction.bids.length ? teamName(auction.topBid.teamId) : "No bids yet"}</small></div></div>
+    {auction ? <section className="auction-card"><div className="auction-heading"><div><p className="eyebrow">{auction.kind === "rookie" ? "ROOKIE AUCTION" : "FREE AGENT AUCTION"} · {auction.status.toUpperCase()}</p><h3>{auction.player.name}{auction.player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</h3><span>{auction.player.position} · {auction.player.nflTeam || "NFL team not listed"}</span></div><div className="auction-price"><span>{decision?.matchDecision === "matched" ? "MATCHED AT" : auction.bids.length ? "TOP BID" : "OPENING BID"}</span><strong>{money(decision?.matchOffer ?? auction.topBid.amount)}</strong><small>{auction.bids.length ? teamName(auction.topBid.teamId) : "No bids yet"}</small></div></div>
       <div className={`auction-status-banner ${boardStatus.className}`}><b>{boardStatus.text}</b><span>{auction.bids.length ? `${teamName(auction.topBid.teamId)} leads at ${money(auction.topBid.amount)} / year` : holdsMatchRights ? "You may match another team's offer after bidding closes." : "Be the first to bid."}</span></div>
-      {auction.status === "bidding" && <div className="auction-clock"><span>BIDDING CLOSES IN</span><strong>{secondsLeft(auction.biddingDeadline)}s</strong><small>Every valid bid resets the 10-second clock.</small></div>}
+      {auction.status === "bidding" && <div className="auction-clock"><span>BIDDING CLOSES IN</span><strong>{secondsLeft(auction.biddingDeadline)}s</strong><small>Starts at 20 seconds; each valid bid resets it to 10.</small></div>}
       {auction.status === "matching" && auction.matchingTeamId && <div className="auction-clock match-clock"><span>MATCH WINDOW</span><strong>{decision?.matchDecision ? "Decision recorded" : `${Math.floor(secondsLeft(auction.matchDeadline) / 60)}:${String(secondsLeft(auction.matchDeadline) % 60).padStart(2, "0")}`}</strong><small>{decision?.matchDecision ? "Awarding player…" : `Waiting for ${teamName(auction.matchingTeamId)} · ${new Date(auction.matchDeadline ?? Date.now()).toLocaleTimeString()}`}</small></div>}
       {auction.status === "bidding" ? <div className="bid-controls">{myTeam ? <>
         <div className="bid-input"><label>Your bid ($ / year)</label><input type="number" min={bidMinimum} max={annualMaxBid} step={bidStep} value={amount} onChange={(e) => setAmount(Number(e.target.value))} /><small>Current space {money(myCapSpace)} · max {money(annualMaxBid)} / year</small></div>
         <div className="bid-input"><label>Contract length</label><select value={years} onChange={(e) => setYears(Number(e.target.value))}>{[1, 2, 3, 4, 5].map((item) => <option key={item}>{item}</option>)}</select><small>Max offer covers all contract seasons.</small></div>
-        <div className="bid-input"><label>Bid increment</label><select value={bidStep} onChange={(e) => setBidStep(Number(e.target.value))}>{[1, 5, 10].map((step) => <option key={step} value={step}>${step}</option>)}</select><small>Minimum next bid: {money(bidMinimum)}</small></div>
+        <div className="bid-input"><label>Bid increment</label><div className="bid-step-buttons" role="group" aria-label="Bid increment">{[1, 5, 10].map((step) => <button type="button" key={step} className={bidStep === step ? "bid-step-button selected" : "bid-step-button"} aria-pressed={bidStep === step} onClick={() => selectBidStep(step)}>${step}</button>)}</div><small>Minimum next bid: {money(bidMinimum)}</small></div>
         <button className="primary" disabled={blockedBid || !hasRoomForPlayer(myTeam, league) || amount < bidMinimum || amount > annualMaxBid || (amount - auction.topBid.amount) % bidStep !== 0} onClick={bid}>Place bid <CircleDollarSign size={16} /></button>
         {blockedBid && <span className="muted">You hold matching rights and cannot bid; you may match after bidding closes.</span>}
         {commissioner && <button className="quiet-button" disabled={secondsLeft(auction.biddingDeadline) > 0} onClick={() => closeBidding()}>Close bidding</button>}
@@ -884,7 +942,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
       {nominationPlayers.length ? <div className="nomination-board">{nominationPlayers.map((player) => {
         const points = projectedPoints(player);
         return <button type="button" className={`nomination-player-row ${playerId === player.id ? "selected" : ""}`} key={player.id} onClick={() => setPlayerId(player.id)}>
-          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><b>{player.name}</b><small>{player.nflTeam || "NFL team not listed"}{player.rookie ? " · rookie" : ""}</small></span><span className="nomination-player-rank">{player.adp <= 5000 ? `#${player.adp}` : "—"}<small>rank</small></span><span className="nomination-player-points">{typeof points === "number" ? points.toFixed(1) : "—"}<small>pts</small></span>
+          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{player.adp <= 5000 ? `#${player.adp}` : "—"}<small>rank</small></span><span className="nomination-player-points">{typeof points === "number" ? points.toFixed(1) : "—"}<small>pts</small></span>
         </button>;
       })}</div> : <EmptyState title="No eligible players found" text={pool.length ? "Try another search." : "Ask the commissioner to refresh the Sleeper player pool."} />}
       {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) && <span className="muted">Your active roster is full.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
@@ -897,14 +955,14 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ru
       {draft.round === 3 && !draft.rookieComplete && !draft.rookieOpen && currentPickIndex >= roundPickOrder.length && <button className="primary" onClick={completeRookieDraft}>Mark rookie draft complete <Check size={15} /></button>}
       <button className="danger-outline" disabled={draft.rookieComplete && !draft.awardedPlayers} onClick={resetDraft}>Reset draft for testing</button>
       {draft.rookieComplete && !draft.awardedPlayers && <p className="table-note">This completed draft predates award tracking and cannot be safely undone.</p>}
-      <p className="table-note">Auctions close automatically after 10 seconds without a bid. Matching rights get {league.matchMinutes ?? 5} minutes. At least one Draft Room must remain open for client-side timers to progress.</p>
+      <p className="table-note">Each player starts with 20 seconds; every valid bid resets the clock to 10 seconds. Matching rights get {league.matchMinutes ?? 5} minutes. At least one Draft Room must remain open for client-side timers to progress.</p>
     </section>}
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">DRAFT ORDER</p><h3>Round {draft.round} · nomination turns</h3></div><span className="count-pill">{Math.max(0, roundPickOrder.length - currentPickIndex)} picks left</span></div><div className="pick-order-list">{roundPickOrder.map((teamId, index) => {
       const team = teams.find((item) => item.id === teamId);
       if (!team) return null;
       const completed = index < currentPickIndex;
       const onClock = index === currentPickIndex;
-      return <div className={`pick-order-row ${onClock ? "on-clock" : ""} ${completed ? "completed" : ""}`} key={`${teamId}-${index}`}><span className="leader-rank">#{index + 1}</span><div className="leader-team"><b>{team.name}</b><span>{team.isPlayoffTeam ? "Playoff team · tiebreaker order" : `Max PF ${team.maxPF || "not entered"}`}</span></div><strong>{completed ? "PICK MADE" : onClock ? "ON THE CLOCK" : "UP NEXT"}</strong></div>;
+      return <div className={`pick-order-row ${onClock ? "on-clock" : ""} ${completed ? "completed" : ""}`} key={`${teamId}-${index}`}><span className="leader-rank">#{index + 1}</span><div className="leader-team"><b>{team.name}</b><span>{Object.keys(league.sleeperDraftOrder ?? {}).length ? `Sleeper ${league.sleeperDraftOrderType ?? "linear"} draft order` : team.isPlayoffTeam ? "Playoff team · tiebreaker order" : `Max PF ${team.maxPF || "not entered"}`}</span></div><strong>{completed ? "PICK MADE" : onClock ? "ON THE CLOCK" : "UP NEXT"}</strong></div>;
     })}{!roundPickOrder.length && <p className="table-note">No owned picks found for this season and round.</p>}</div></section>
   </div>;
 }
@@ -1009,7 +1067,7 @@ function TradeAssets({ label, team, selectedPlayers, setSelectedPlayers, selecte
   return <div className="asset-list"><h4>{label}</h4>{team.players.filter((player) => player.status !== "cut").map((player) => <label className="asset-option" key={player.id}><input type="checkbox" checked={selectedPlayers.includes(player.id)} onChange={() => setSelectedPlayers(selectedPlayers.includes(player.id) ? selectedPlayers.filter((id) => id !== player.id) : [...selectedPlayers, player.id])} /><span>{player.name}<small>{player.position} · {money(player.salary)} · {player.yearsRemaining}y</small></span></label>)}<button className="text-button" onClick={() => setShowPicks(!showPicks)}><Award size={14} /> {showPicks ? "Hide draft picks" : "Add draft picks"}</button>{showPicks && picks.map(({ pick, index }) => <label className="asset-option" key={`${pick.season}-${pick.round}-${index}`}><input type="checkbox" checked={selectedPicks.includes(index)} onChange={() => setSelectedPicks(selectedPicks.includes(index) ? selectedPicks.filter((value) => value !== index) : [...selectedPicks, index])} /><span>{pick.season} Round {pick.round}<small>Originally {pick.originalTeamId}</small></span></label>)}</div>;
 }
 
-function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: { league: League; teams: Team[]; user: User; isCommissioner: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void>; setNotice: (notice: string) => void }) {
+function Commissioner({ league, teams, draft, user, isCommissioner, visible, run, setNotice, setError }: { league: League; teams: Team[]; draft: DraftState; user: User; isCommissioner: boolean; visible: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void>; setNotice: (notice: string) => void; setError: Dispatch<SetStateAction<string>> }) {
   const database = db;
   if (!database) return <EmptyState title="Firebase is not available" text="Reconnect the Firebase project and reload the app." />;
   const [sleeperId, setSleeperId] = useState(league.sleeperLeagueId);
@@ -1019,6 +1077,7 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
   const [selectedRosterId, setSelectedRosterId] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [draftSyncing, setDraftSyncing] = useState(false);
   const [csvFileName, setCsvFileName] = useState("");
   const [csvRows, setCsvRows] = useState<ContractCsvRow[]>([]);
   const [sleeperPlayers, setSleeperPlayers] = useState<SleeperMatchRecord[]>([]);
@@ -1026,6 +1085,15 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
   const [playerOverrides, setPlayerOverrides] = useState<Record<number, string>>({});
   const [playerSearch, setPlayerSearch] = useState<Record<number, string>>({});
   const [csvBusy, setCsvBusy] = useState(false);
+  const [autoSyncLastCheckedAt, setAutoSyncLastCheckedAt] = useState<number | null>(null);
+  const autoSyncInProgress = useRef(false);
+  const lastRosterSnapshot = useRef<string | null>(null);
+  const lastTradedPicksSnapshot = useRef<string | null>(null);
+  const currentDraft = useRef(draft);
+  const syncRostersRef = useRef<(targetSleeperId: string, notify: boolean) => Promise<void>>(async () => {});
+  const syncDraftPicksRef = useRef<(targetSleeperId: string, automatic: boolean) => Promise<boolean>>(async () => false);
+  currentDraft.current = draft;
+  useEffect(() => setSleeperId(league.sleeperLeagueId), [league.sleeperLeagueId]);
   const selectedRoster = teams.find((team) => team.id === selectedRosterId);
   const csvTeamNames = useMemo(() => [...new Set(csvRows.map((row) => row.teamName))], [csvRows]);
   const importPreview = useMemo(() => {
@@ -1050,6 +1118,14 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
     if (importKeys.has(key)) duplicateImports.add(key);
     importKeys.add(key);
   }
+  const sleeperPickNumber = (pick: DraftPick) => {
+    const draftSlot = league.sleeperDraftOrder?.[pick.originalTeamId];
+    if (draftSlot === undefined) return null;
+    const roundSlot = league.sleeperDraftOrderType === "snake" && pick.round % 2 === 0
+      ? teams.length - draftSlot + 1
+      : draftSlot;
+    return (pick.round - 1) * teams.length + roundSlot;
+  };
   const allPicks = useMemo(() => {
     const seen = new Set<string>();
     return teams.flatMap((team) => team.picks).filter((pick) => {
@@ -1057,18 +1133,23 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
       if (seen.has(key)) return false;
       seen.add(key);
       return pick.season === league.season;
-    }).sort((a, b) => a.round - b.round || a.originalTeamId.localeCompare(b.originalTeamId));
-  }, [teams, league.season]);
+    }).sort((a, b) => a.round - b.round ||
+      (sleeperPickNumber(a) ?? Number.MAX_SAFE_INTEGER) -
+        (sleeperPickNumber(b) ?? Number.MAX_SAFE_INTEGER) ||
+      a.originalTeamId.localeCompare(b.originalTeamId));
+  }, [teams, league.season, league.sleeperDraftOrder, league.sleeperDraftOrderType]);
   const saveSettings = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     void run(async () => {
+      const nextSleeperLeagueId = sleeperId.trim();
       await updateDoc(doc(database, "leagues", league.id), {
         name: String(data.get("name")), season: Number(data.get("season")), salaryCap: Number(data.get("salaryCap")),
         rosterLimit: Number(data.get("rosterLimit")), irLimit: Number(data.get("irLimit")), taxiLimit: Number(data.get("taxiLimit")),
         bidIncrement: Number(data.get("bidIncrement")), matchMinutes: Number(data.get("matchMinutes")),
         contractLockAt: String(data.get("contractLockAt")), freeAgentDraftAt: String(data.get("freeAgentDraftAt")),
-        rookieDraftAt: String(data.get("rookieDraftAt")), sleeperLeagueId: sleeperId,
+        rookieDraftAt: String(data.get("rookieDraftAt")), sleeperLeagueId: nextSleeperLeagueId,
+        ...(nextSleeperLeagueId !== league.sleeperLeagueId ? { sleeperDraftOrder: {} } : {}),
       });
     }, "League settings saved.");
   };
@@ -1286,42 +1367,85 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
       setNotice(`Imported ${refreshed.length.toLocaleString()} players and ${projectionSeasonType} Week ${projectionWeek} projections from Sleeper.`);
     } finally { setSyncing(false); }
   };
-  const syncRosters = async () => {
-    if (!sleeperId.trim()) throw new Error("Set a Sleeper league ID first.");
+  const syncRosters = async (targetSleeperId = sleeperId, notify = true) => {
+    const activeSleeperId = targetSleeperId.trim();
+    if (!activeSleeperId) throw new Error("Set a Sleeper league ID first.");
     setBusy(true);
     try {
-      const [usersResponse, rostersResponse, poolResponse] = await Promise.all([
-        fetch(`https://api.sleeper.app/v1/league/${sleeperId}/users`),
-        fetch(`https://api.sleeper.app/v1/league/${sleeperId}/rosters`),
-        fetch(`https://api.sleeper.app/v1/players/nfl`),
+      const [usersResponse, rostersResponse] = await Promise.all([
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/users`),
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/rosters`),
       ]);
-      if (!usersResponse.ok || !rostersResponse.ok || !poolResponse.ok) throw new Error("Sleeper roster sync failed. Check the league ID and try again.");
+      if (!usersResponse.ok || !rostersResponse.ok) throw new Error("Sleeper roster sync failed. Check the league ID and try again.");
       const users = await usersResponse.json() as { user_id: string; username?: string; display_name?: string; metadata?: { team_name?: string } }[];
-      const rosters = await rostersResponse.json() as { owner_id: string; players?: string[]; reserve?: string[]; taxi?: string[] }[];
-      const source = await poolResponse.json() as Record<string, SleeperPlayerData>;
+      const rosters = await rostersResponse.json() as { roster_id: number; owner_id: string; players?: string[]; reserve?: string[]; taxi?: string[] }[];
+      const rosterByTeam = teams.map((team) => {
+        const userMatch = team.sleeperUsername
+          ? users.find((item) => emailKey(item.username ?? "") === emailKey(team.sleeperUsername ?? ""))
+          : undefined;
+        if (!userMatch) throw new Error(`Set a matching Sleeper username for ${team.name} before syncing rosters.`);
+        const roster = rosters.find((item) => item.owner_id === userMatch.user_id);
+        if (!roster) throw new Error(`Sleeper roster for ${team.name} could not be found.`);
+        return { team, userMatch, roster };
+      });
+      if (new Set(rosterByTeam.map(({ roster }) => roster.roster_id)).size !== teams.length) {
+        throw new Error("Multiple league teams are linked to the same Sleeper roster.");
+      }
+
+      const existingPlayers = new Map(teams.flatMap((team) => team.players.map((player) => [player.id, player] as const)));
+      const rosteredPlayerIds = new Set(rosterByTeam.flatMap(({ roster }) =>
+        [...(roster.players ?? []), ...(roster.reserve ?? []), ...(roster.taxi ?? [])],
+      ));
+      const untrackedPlayerIds = [...rosteredPlayerIds].filter((id) => !existingPlayers.has(id));
+      const playerIdsNeedingWaiverLookup = [...rosteredPlayerIds].filter((id) => {
+        const player = existingPlayers.get(id);
+        return !player || (player.acquisition === "sleeper" && player.salary < 1);
+      });
+      const source: Record<string, SleeperPlayerData> = untrackedPlayerIds.length ? await fetchSleeperPlayers() : {};
+      const waiverBids = new Map<string, number>();
+      if (playerIdsNeedingWaiverLookup.length) {
+        const transactionPages = await Promise.all(Array.from({ length: 18 }, async (_, index) => {
+          const week = index + 1;
+          const response = await fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/transactions/${week}`);
+          if (!response.ok) throw new Error(`Sleeper transaction lookup failed for week ${week} (${response.status}).`);
+          return await response.json() as SleeperTransaction[];
+        }));
+        for (const transaction of transactionPages.flat()
+          .filter((item) => item.type === "waiver" && item.status === "complete")
+          .sort((a, b) => a.created - b.created)) {
+          const bid = transaction.settings?.waiver_bid;
+          if (typeof bid !== "number" || !Number.isFinite(bid) || !transaction.adds) continue;
+          for (const [playerId, rosterId] of Object.entries(transaction.adds)) {
+            if (rosterId !== null) waiverBids.set(`${playerId}:${rosterId}`, Math.max(1, bid));
+          }
+        }
+      }
+
       const batch = writeBatch(database);
-      const rosteredPlayerIds = new Set<string>();
-      for (const team of teams) {
-        const userMatch = users.find((item) => emailKey(item.username ?? "") === emailKey(team.sleeperUsername ?? ""));
-        const roster = rosters.find((item) => item.owner_id === userMatch?.user_id);
-        if (!roster) continue;
-        const existing = new Map(team.players.map((player) => [player.id, player]));
+      for (const { team, userMatch, roster } of rosterByTeam) {
         const ids = [...new Set([...(roster.players ?? []), ...(roster.reserve ?? []), ...(roster.taxi ?? [])])];
-        ids.forEach((id) => rosteredPlayerIds.add(id));
         const sleeperStatus = (id: string, rookie: boolean): PlayerStatus =>
           roster.taxi?.includes(id) && rookie ? "Taxi" : roster.reserve?.includes(id) ? "IR" : "active";
         const players: Player[] = ids.flatMap((id) => {
-          const current = existing.get(id);
-          if (current) return [{ ...current, status: sleeperStatus(id, current.rookie) }];
+          const current = existingPlayers.get(id);
+          const waiverBid = waiverBids.get(`${id}:${roster.roster_id}`);
+          if (current) {
+            const updatePlaceholder = current.acquisition === "sleeper" && current.salary < 1;
+            return [{
+              ...current,
+              ...(updatePlaceholder ? { salary: waiverBid ?? 1, acquisition: waiverBid === undefined ? current.acquisition : "waiver" } : {}),
+              status: sleeperStatus(id, current.rookie),
+            }];
+          }
           const sleeperPlayer = source[id];
           const pos = sleeperPlayer?.position === "DEF" ? "DEF" : sleeperPlayer?.position;
           const name = sleeperPlayer ? sleeperPlayerName(sleeperPlayer) : "";
           if (!name || !positions.includes(pos as typeof positions[number])) return [];
           const rookie = sleeperPlayer.years_exp === 0;
-          return [{ id, name, position: pos as Player["position"], nflTeam: sleeperPlayer.team ?? "", salary: 0, yearsRemaining: 1, contractEndSeason: league.season, status: sleeperStatus(id, rookie), acquisition: "sleeper", rookie, tagEligible: false }];
+          return [{ id, name, position: pos as Player["position"], nflTeam: sleeperPlayer.team ?? "", salary: waiverBid ?? 1, yearsRemaining: 1, contractEndSeason: league.season, status: sleeperStatus(id, rookie), acquisition: waiverBid === undefined ? "sleeper" : "waiver", rookie, tagEligible: false }];
         });
         const removedContracts = team.players
-          .filter((player) => !ids.includes(player.id) && player.contractEndSeason >= league.season)
+          .filter((player) => !rosteredPlayerIds.has(player.id) && player.contractEndSeason >= league.season)
           .map((player) => ({ playerId: player.id, playerName: player.name, position: player.position, nflTeam: player.nflTeam, salary: player.salary, endSeason: player.contractEndSeason, yearsRemaining: player.yearsRemaining, acquisition: player.acquisition, rookie: player.rookie, tagEligible: player.tagEligible, tagged: player.tagged, waiverTagged: player.waiverTagged }));
         batch.update(doc(database, "leagues", league.id, "teams", team.id), {
           players,
@@ -1337,9 +1461,220 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
         rosteredIds.slice(i, i + 450).forEach((id) => removeBatch.delete(doc(database, "leagues", league.id, "pool", id)));
         await removeBatch.commit();
       }
-      setNotice("Sleeper rosters synced. Existing contract details were preserved; newly imported players have $0 contracts until edited.");
+      if (notify) setNotice("Sleeper rosters synced. Existing contracts were preserved; new players have at least $1 contracts, with waiver bids applied.");
     } finally { setBusy(false); }
   };
+  const syncDraftPicks = async (targetSleeperId = sleeperId, automatic = false): Promise<boolean> => {
+    const activeSleeperId = targetSleeperId.trim();
+    if (!activeSleeperId) throw new Error("Set a Sleeper league ID first.");
+    if (draft.rookieOpen || draft.auction || (draft.currentPickIndex ?? 0) > 0) {
+      throw new Error("Close or reset the active rookie draft before syncing Sleeper picks.");
+    }
+    if (!teams.length) throw new Error("Add teams before syncing Sleeper draft picks.");
+    setDraftSyncing(true);
+    try {
+      const [usersResponse, rostersResponse, draftsResponse, tradedPicksResponse] = await Promise.all([
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/users`),
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/rosters`),
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/drafts`),
+        fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/traded_picks`),
+      ]);
+      const failedResponse = [
+        { endpoint: "users", response: usersResponse },
+        { endpoint: "rosters", response: rostersResponse },
+        { endpoint: "drafts", response: draftsResponse },
+        { endpoint: "traded picks", response: tradedPicksResponse },
+      ].find(({ response }) => !response.ok);
+      if (failedResponse) throw new Error(`Sleeper ${failedResponse.endpoint} request failed (${failedResponse.response.status}). Check the league ID and try again.`);
+      const [users, rosters, sleeperDrafts, tradedPicks] = await Promise.all([
+        usersResponse.json() as Promise<SleeperLeagueUser[]>,
+        rostersResponse.json() as Promise<SleeperLeagueRoster[]>,
+        draftsResponse.json() as Promise<SleeperDraft[]>,
+        tradedPicksResponse.json() as Promise<SleeperTradedPick[]>,
+      ]);
+      const seasonDrafts = sleeperDrafts.filter((item) => Number(item.season) === league.season);
+      const activeDrafts = seasonDrafts.filter((item) => item.status !== "complete");
+      const sleeperDraft = activeDrafts.length === 1
+        ? activeDrafts[0]
+        : seasonDrafts.length === 1 ? seasonDrafts[0] : undefined;
+      if (!sleeperDraft) {
+        if (automatic) return false;
+        throw new Error(`Sleeper must have exactly one draft configured for season ${league.season}.`);
+      }
+      const orderType = sleeperDraft.settings?.order_type ?? sleeperDraft.type;
+      if (orderType !== "linear" && orderType !== "snake") {
+        throw new Error("Sleeper did not return a supported draft order type (linear or snake).");
+      }
+
+      const teamBySleeperUserId = new Map<string, string>();
+      const sleeperUserIdByTeamId = new Map<string, string>();
+      for (const team of teams) {
+        const userMatch = (team.sleeperUserId
+          ? users.find((item) => item.user_id === team.sleeperUserId)
+          : undefined) ?? users.find((item) =>
+          !!team.sleeperUsername && emailKey(item.username ?? "") === emailKey(team.sleeperUsername),
+        );
+        if (!userMatch) {
+          throw new Error(`Set a matching Sleeper username for ${team.name} before syncing draft picks.`);
+        }
+        if (teamBySleeperUserId.has(userMatch.user_id)) {
+          throw new Error(`Sleeper user ${userMatch.username ?? userMatch.user_id} is linked to more than one team.`);
+        }
+        teamBySleeperUserId.set(userMatch.user_id, team.id);
+        sleeperUserIdByTeamId.set(team.id, userMatch.user_id);
+      }
+
+      const teamByRosterId = new Map<string, string>();
+      for (const roster of rosters) {
+        const teamId = teamBySleeperUserId.get(roster.owner_id);
+        if (!teamId) {
+          throw new Error(`Sleeper roster ${roster.roster_id} is not linked to a league team. Check each team's Sleeper username.`);
+        }
+        teamByRosterId.set(String(roster.roster_id), teamId);
+      }
+      if (teamByRosterId.size !== teams.length || new Set(teamByRosterId.values()).size !== teams.length) {
+        throw new Error("Sleeper roster count does not match the teams configured in this league.");
+      }
+
+      const sleeperDraftOrder: Record<string, number> = {};
+      const draftOrderEntries = Object.entries(sleeperDraft.draft_order ?? {});
+      if (draftOrderEntries.length) {
+        for (const [userId, slotValue] of draftOrderEntries) {
+          const teamId = teamBySleeperUserId.get(userId);
+          if (!teamId) throw new Error("Sleeper's draft order includes an unlinked manager.");
+          sleeperDraftOrder[teamId] = Number(slotValue);
+        }
+      } else {
+        for (const [slotValue, rosterId] of Object.entries(sleeperDraft.slot_to_roster_id ?? {})) {
+          const teamId = teamByRosterId.get(String(rosterId));
+          if (!teamId) throw new Error("Sleeper's draft slots include an unlinked roster.");
+          sleeperDraftOrder[teamId] = Number(slotValue);
+        }
+      }
+      const slots = Object.values(sleeperDraftOrder);
+      if (slots.length !== teams.length || slots.some((slot) => !Number.isInteger(slot) || slot < 1) ||
+        new Set(slots).size !== teams.length) {
+        throw new Error("Sleeper did not return one unique draft slot for every league team.");
+      }
+
+      const picksByTeam = new Map(teams.map((team) => [team.id, [] as DraftPick[]]));
+      for (const roster of rosters) {
+        const originalTeamId = teamByRosterId.get(String(roster.roster_id));
+        if (!originalTeamId) throw new Error(`Sleeper roster ${roster.roster_id} could not be mapped.`);
+        for (let round = 1; round <= 3; round += 1) {
+          const pick: DraftPick = {
+            season: league.season,
+            round,
+            originalTeamId,
+            ownerTeamId: originalTeamId,
+          };
+          picksByTeam.get(originalTeamId)?.push(pick);
+        }
+      }
+      for (const tradedPick of tradedPicks.filter((item) => Number(item.season) === league.season)) {
+        if (!Number.isInteger(tradedPick.round) || tradedPick.round < 1 || tradedPick.round > 3) continue;
+        const originalTeamId = teamByRosterId.get(String(tradedPick.roster_id));
+        const ownerTeamId = teamByRosterId.get(String(tradedPick.owner_id));
+        if (!originalTeamId || !ownerTeamId) {
+          throw new Error("A Sleeper traded pick belongs to a roster that is not linked to a league team.");
+        }
+        for (const [teamId, picks] of picksByTeam) {
+          picksByTeam.set(teamId, picks.filter((pick) =>
+            pick.round !== tradedPick.round || pick.originalTeamId !== originalTeamId,
+          ));
+        }
+        picksByTeam.get(ownerTeamId)?.push({
+          season: league.season,
+          round: tradedPick.round,
+          originalTeamId,
+          ownerTeamId,
+        });
+      }
+
+      const batch = writeBatch(database);
+      for (const team of teams) {
+        const retainedPicks = team.picks.filter((pick) => pick.season !== league.season);
+        batch.update(doc(database, "leagues", league.id, "teams", team.id), {
+          picks: [...retainedPicks, ...(picksByTeam.get(team.id) ?? [])],
+          sleeperUserId: sleeperUserIdByTeamId.get(team.id),
+        });
+      }
+      batch.update(doc(database, "leagues", league.id), {
+        sleeperLeagueId: activeSleeperId,
+        sleeperDraftOrder,
+        sleeperDraftOrderType: orderType,
+      });
+      await batch.commit();
+      return true;
+    } finally { setDraftSyncing(false); }
+  };
+  syncRostersRef.current = syncRosters;
+  syncDraftPicksRef.current = syncDraftPicks;
+  useEffect(() => {
+    if (!isCommissioner || !league.sleeperLeagueId.trim() || !teams.length) return;
+    lastRosterSnapshot.current = null;
+    lastTradedPicksSnapshot.current = null;
+    let active = true;
+    const checkSleeper = async () => {
+      if (!active || autoSyncInProgress.current || document.visibilityState !== "visible") return;
+      autoSyncInProgress.current = true;
+      try {
+        const [rostersResponse, tradedPicksResponse] = await Promise.all([
+          fetch(`https://api.sleeper.app/v1/league/${league.sleeperLeagueId}/rosters`),
+          fetch(`https://api.sleeper.app/v1/league/${league.sleeperLeagueId}/traded_picks`),
+        ]);
+        if (!rostersResponse.ok || !tradedPicksResponse.ok) {
+          throw new Error(`Sleeper change check failed (${!rostersResponse.ok ? rostersResponse.status : tradedPicksResponse.status}).`);
+        }
+        const [rosters, tradedPicks] = await Promise.all([
+          rostersResponse.json() as Promise<{ roster_id: number; owner_id: string; players?: string[]; reserve?: string[]; taxi?: string[] }[]>,
+          tradedPicksResponse.json() as Promise<SleeperTradedPick[]>,
+        ]);
+        const rosterSignature = JSON.stringify(rosters.map((roster) => ({
+          roster_id: roster.roster_id,
+          owner_id: roster.owner_id,
+          players: [...(roster.players ?? [])].sort(),
+          reserve: [...(roster.reserve ?? [])].sort(),
+          taxi: [...(roster.taxi ?? [])].sort(),
+        })).sort((a, b) => a.roster_id - b.roster_id));
+        const tradedPicksSignature = JSON.stringify(tradedPicks.map((pick) => ({
+          season: pick.season,
+          round: pick.round,
+          roster_id: pick.roster_id,
+          owner_id: pick.owner_id,
+        })).sort((a, b) => Number(a.season) - Number(b.season) ||
+          a.round - b.round || a.roster_id - b.roster_id || a.owner_id - b.owner_id));
+        if (!active) return;
+        if (lastRosterSnapshot.current !== rosterSignature) {
+          await syncRostersRef.current(league.sleeperLeagueId, false);
+          lastRosterSnapshot.current = rosterSignature;
+        }
+        const activeDraft = currentDraft.current;
+        const draftIsSafeToSync = !activeDraft.rookieOpen && !activeDraft.auction && (activeDraft.currentPickIndex ?? 0) === 0;
+        if (draftIsSafeToSync && lastTradedPicksSnapshot.current !== tradedPicksSignature) {
+          const synced = await syncDraftPicksRef.current(league.sleeperLeagueId, true);
+          if (synced) lastTradedPicksSnapshot.current = tradedPicksSignature;
+        }
+        setError((current) => current.startsWith("Automatic Sleeper sync failed:") ? "" : current);
+      } catch (cause) {
+        if (active) setError(`Automatic Sleeper sync failed: ${errorText(cause)}`);
+      } finally {
+        autoSyncInProgress.current = false;
+        if (active) setAutoSyncLastCheckedAt(Date.now());
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void checkSleeper();
+    };
+    void checkSleeper();
+    const interval = window.setInterval(() => void checkSleeper(), 5 * 60 * 1000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isCommissioner, league.id, league.sleeperLeagueId, teams.length]);
   const clearRosters = () => {
     if (!window.confirm("Clear all team rosters and dead contracts? This cannot be undone.")) return;
     void run(async () => {
@@ -1401,11 +1736,32 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
       transaction.update(nextRef, { picks: [...nextTeam.picks.filter((item) => pickKey(item) !== pickKey(pick)), { ...moving, ownerTeamId: nextTeam.id }] });
     });
   }, "Draft pick ownership updated.");
+  if (!visible) return null;
   return <div className="view-stack"><div className="commissioner-banner"><div className="metric-icon gold"><Crown /></div><div><p className="eyebrow">LEAGUE ADMINISTRATION</p><h2>Commissioner console</h2><p>League-wide controls, integrations, and season operations.</p></div></div>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">LEAGUE CONFIGURATION</p><h3>Rules & schedule</h3></div><Settings size={19} className="muted-icon" /></div><form onSubmit={saveSettings}><div className="settings-grid"><label>League name<input name="name" defaultValue={league.name} required /></label><label>Season<input name="season" type="number" defaultValue={league.season} required /></label><label>Salary cap ($)<input name="salaryCap" type="number" defaultValue={league.salaryCap} required /></label><label>Active roster limit<input name="rosterLimit" type="number" defaultValue={league.rosterLimit} required /></label><label>IR spots<input name="irLimit" type="number" defaultValue={league.irLimit} required /></label><label>Taxi spots<input name="taxiLimit" type="number" defaultValue={league.taxiLimit} required /></label><label>Bid increment ($)<input name="bidIncrement" type="number" min="1" defaultValue={league.bidIncrement} required /></label><label>Match window (minutes)<input name="matchMinutes" type="number" min="1" defaultValue={league.matchMinutes ?? 5} required /></label><label>Contract lock deadline<input name="contractLockAt" type="datetime-local" defaultValue={league.contractLockAt} /></label><label>Rookie draft<input name="rookieDraftAt" type="datetime-local" defaultValue={league.rookieDraftAt} /></label><label>Free agent draft<input name="freeAgentDraftAt" type="datetime-local" defaultValue={league.freeAgentDraftAt} /></label><label>Sleeper league ID<input value={sleeperId} onChange={(e) => setSleeperId(e.target.value)} /></label></div><div className="settings-actions"><button className="primary">Save league settings</button><button type="button" className={league.seasonStarted ? "danger-outline" : "quiet-button"} onClick={lockSeason}>{league.seasonStarted ? "Contracts locked" : "Lock contracts for season"}</button></div></form></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TEAM ROSTER</p><h3>Teams & managers</h3></div><span className="count-pill">{teams.length} teams</span></div><div className="inline-form team-add-form"><input value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="Team name" /><input value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} type="email" placeholder="Manager email" /><input value={sleeperUsername} onChange={(e) => setSleeperUsername(e.target.value)} placeholder="Sleeper username (optional)" /><button className="primary" onClick={addTeam}><Plus size={15} /> Add team</button></div><div className="team-admin-list">{teams.map((team) => <div className="team-admin-row" key={team.id}><div className="team-admin-id"><div className="avatar">{team.name.slice(0, 1)}</div><span><b>{team.name}</b><small>{team.ownerEmail}</small></span></div><input aria-label="Sleeper username" placeholder="Sleeper username" defaultValue={team.sleeperUsername ?? ""} onBlur={(e) => e.target.value !== (team.sleeperUsername ?? "") && updateTeam(team, { sleeperUsername: e.target.value })} /><label className="max-pf">Max PF<input type="number" min="0" defaultValue={team.maxPF || ""} onBlur={(e) => Number(e.target.value) !== team.maxPF && updateTeam(team, { maxPF: Number(e.target.value) })} /></label><label className="check-label"><input type="checkbox" checked={team.isPlayoffTeam} onChange={(e) => updateTeam(team, { isPlayoffTeam: e.target.checked })} /> Playoff team</label><button className="quiet-button" onClick={() => renameTeam(team)}>Rename</button><button className="quiet-button" onClick={() => setSelectedRosterId(selectedRosterId === team.id ? "" : team.id)}>{selectedRosterId === team.id ? "Close roster" : "Manage roster"}</button><button className="quiet-button" onClick={() => assignPicks(team)}>Assign picks</button><button className="icon-danger" aria-label="Remove team" onClick={() => removeTeam(team)}><Trash2 size={15} /></button></div>)}</div></section>
     {selectedRoster && <section className="panel"><div className="panel-heading"><div><p className="eyebrow">COMMISSIONER ROSTER OVERRIDE</p><h3>{selectedRoster.name}</h3></div><button className="quiet-button" onClick={() => setSelectedRosterId("")}>Close</button></div><TeamView league={league} team={selectedRoster} commissioner={true} run={run} /></section>}
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>Draft pick ownership</h3></div><Award size={19} className="muted-icon" /></div>{allPicks.length ? allPicks.map((pick) => { const ownerId = teams.find((team) => team.picks.some((item) => item.season === pick.season && item.round === pick.round && item.originalTeamId === pick.originalTeamId && item.ownerTeamId === team.id))?.id ?? ""; const original = teams.find((team) => team.id === pick.originalTeamId)?.name ?? "Unknown"; return <div className="draft-toggle-row" key={`${pick.season}-${pick.round}-${pick.originalTeamId}`}><div><b>{pick.season} · Round {pick.round} · {original}</b><small>Current owner: {teams.find((team) => team.id === ownerId)?.name ?? "Unassigned"}</small></div><select value={ownerId} onChange={(e) => changePickOwner(pick, e.target.value)}><option value="" disabled>Unassigned</option>{teams.map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}</select></div>; }) : <EmptyState title="No draft picks assigned" text="Use “Assign picks” next to each team to create their three original-round picks." />}</section>
+    <section className="panel">
+      <div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>Draft pick ownership</h3></div><Award size={19} className="muted-icon" /></div>
+      {allPicks.length ? allPicks.map((pick) => {
+        const ownerId = teams.find((team) => team.picks.some((item) =>
+          item.season === pick.season && item.round === pick.round &&
+          item.originalTeamId === pick.originalTeamId && item.ownerTeamId === team.id,
+        ))?.id ?? "";
+        const original = teams.find((team) => team.id === pick.originalTeamId)?.name ?? "Unknown";
+        const pickNumber = sleeperPickNumber(pick);
+        return <div className="draft-toggle-row" key={`${pick.season}-${pick.round}-${pick.originalTeamId}`}>
+          <div>
+            <b>{pick.season} · Round {pick.round}{pickNumber ? ` · Pick #${pickNumber}` : ""} · {original}</b>
+            <small>Current owner: {teams.find((team) => team.id === ownerId)?.name ?? "Unassigned"}</small>
+          </div>
+          <select value={ownerId} onChange={(e) => changePickOwner(pick, e.target.value)}>
+            <option value="" disabled>Unassigned</option>
+            {teams.map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}
+          </select>
+        </div>;
+      }) : <EmptyState title="No draft picks assigned" text="Sync picks from Sleeper or use “Assign picks” next to each team to create their three original-round picks." />}
+    </section>
     <section className="panel">
       <div className="panel-heading"><div><p className="eyebrow">COMMISSIONER IMPORT</p><h3>Import contracts from CSV</h3></div><ClipboardList size={19} className="muted-icon" /></div>
       <p className="panel-description">Load a CSV with TeamName, PlayerName, Pos, NFLTeam, Salary, Years, Roster status, and Waiver tag columns. Player names are matched to Sleeper records; blank positions are inferred from Sleeper. Existing players are updated, cut rows become dead contracts, and players omitted from the CSV are left unchanged.</p>
@@ -1443,7 +1799,7 @@ function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: {
         </>}
       </div>}
     </section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username above before syncing rosters. Player pool rank is Sleeper search rank; ADP is not provided by Sleeper’s public players endpoint.</p><div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username above before syncing rosters or draft picks. Roster and traded-pick changes are checked every five minutes while this commissioner account has the app open in a visible browser tab. New players start at $1; completed waiver bids set the contract salary (minimum $1). Player pool rank is Sleeper search rank; ADP is not provided by Sleeper’s public players endpoint.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId || draft.rookieOpen || !!draft.auction || (draft.currentPickIndex ?? 0) > 0} onClick={() => void run(async () => { await syncDraftPicks(); }, "Sleeper draft picks and order synced.")}>{draftSyncing ? "Syncing draft picks…" : "Sync draft picks from Sleeper"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SEASON OPERATIONS</p><h3>Advance league season</h3></div><CalendarDays size={19} className="muted-icon" /></div><p className="panel-description">Advance contracts by one season, release expired players, carry remaining deals forward, clear expired dead money, and reset the draft room. Only tagged, tag-eligible expirations are retained in the player pool with matching rights.</p><button className="danger-outline" onClick={advanceSeason}>Advance to season {league.season + 1}</button></section>
   </div>;
 }

@@ -139,7 +139,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .position-chip.DB { color: #8ec2e2; background: #223b4a; }
 td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10px; }
 .tag-pill, .rookie-pill { padding: 3px 5px; border: 1px solid #544630; border-radius: 4px; color: #e6c876; background: #342d1e; font: 8px var(--mono); }
-.rookie-pill { border-color: #38543a; color: #b3e394; background: #243522; }
+.rookie-pill { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border-color: #8fbd60; border-radius: 999px; color: #e0ffbc; background: #314a27; font: 700 9px var(--mono); letter-spacing: .4px; box-shadow: 0 0 0 1px #8fbd6020; }
 .acquisition { color: #aeb9af; font: 9px var(--mono); text-transform: capitalize; }
 .acquisition.waiver { color: #7ec5e6; }
 .acquisition.rookie { color: #c2a3ed; }
@@ -203,6 +203,10 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .bid-input label { color: #aab6ab; font-size: 10px; }
 .bid-input input, .bid-input select { width: 130px; padding: 8px; font: 11px var(--mono); }
 .bid-input small { color: #839184; font-size: 9px; }
+.bid-step-buttons { display: flex; gap: 5px; }
+.bid-step-button { min-width: 39px; padding: 8px 9px; border: 1px solid #354439; border-radius: 6px; color: #bac6bb; background: #1a251d; font: 10px var(--mono); }
+.bid-step-button:hover { border-color: #70816e; color: #e7eee7; }
+.bid-step-button.selected { border-color: #9bd765; color: #d7f6bd; background: #2a3c27; box-shadow: inset 0 0 0 1px #9bd76533; }
 .bid-controls > .muted { align-self: center; }
 .bid-history { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 22px; border-top: 1px solid #344635; color: #8e9d8f; font-size: 9px; }
 .bid-history span:first-child { font-family: var(--mono); }
@@ -232,8 +236,12 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .nomination-player-row:hover, .nomination-player-row.selected { background: #243226; }
 .nomination-player-row.selected { box-shadow: inset 3px 0 #a9df7b; }
 .nomination-player-main b, .nomination-player-main small, .nomination-player-rank small, .nomination-player-points small { display: block; }
+.nomination-player-name { display: flex; min-width: 0; align-items: center; gap: 7px; }
+.nomination-player-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nomination-player-name .rookie-pill { flex: 0 0 auto; }
 .nomination-player-main b { font-size: 10px; }
 .nomination-player-main small { margin-top: 3px; color: #839184; font-size: 9px; }
+.auction-heading h3 .rookie-pill { margin-left: 9px; vertical-align: middle; }
 .nomination-player-rank, .nomination-player-points { color: #c8d6c6; font: 10px var(--mono); text-align: right; }
 .nomination-player-rank small, .nomination-player-points small { margin-top: 3px; color: #7f8d80; font: 8px sans-serif; text-transform: uppercase; }
 .nomination-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #2c392e; }
@@ -371,6 +379,8 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
   .live-status { font-size: 0; }
   .live-status i { width: 8px; height: 8px; }
   .role-pill { padding: 6px 8px; font-size: 9px; }
+  .commissioner-mode-toggle { padding: 7px; font-size: 0; }
+  .commissioner-mode-toggle svg { width: 16px; height: 16px; }
   .welcome-panel { min-height: 187px; padding: 23px 20px; }
   .welcome-panel h2 { max-width: 250px; font-size: 20px; }
   .welcome-panel p { max-width: 260px; font-size: 10px; line-height: 1.5; }

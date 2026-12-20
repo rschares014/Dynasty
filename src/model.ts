@@ -46,6 +46,7 @@ export interface Team {
   name: string;
   ownerEmail: string;
   sleeperUsername?: string;
+  sleeperUserId?: string;
   franchiseTagsBySeason?: Record<string, string[]>;
   players: Player[];
   deadContracts: DeadContract[];
@@ -68,6 +69,8 @@ export interface League {
   matchMinutes?: number;
   matchHours?: number;
   sleeperLeagueId: string;
+  sleeperDraftOrder?: Record<string, number>;
+  sleeperDraftOrderType?: "linear" | "snake";
   sleeperProjectionSeason?: string;
   sleeperProjectionWeek?: number;
   sleeperProjectionSeasonType?: string;
