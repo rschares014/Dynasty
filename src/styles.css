@@ -148,6 +148,7 @@ tbody tr:last-child td { border-bottom: 0; }
 td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10px; }
 .tag-pill, .rookie-pill { padding: 3px 5px; border: 1px solid #544630; border-radius: 4px; color: #e6c876; background: #342d1e; font: 8px var(--mono); }
 .rookie-pill { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border-color: #8fbd60; border-radius: 999px; color: #e0ffbc; background: #314a27; font: 700 9px var(--mono); letter-spacing: .4px; box-shadow: 0 0 0 1px #8fbd6020; }
+.trade-block-pill { padding: 3px 5px; border: 1px solid #49634a; border-radius: 4px; color: #b6f27d; background: #263a26; font: 8px var(--mono); }
 .acquisition { color: #aeb9af; font: 9px var(--mono); text-transform: capitalize; }
 .acquisition.waiver { color: #7ec5e6; }
 .acquisition.rookie { color: #c2a3ed; }
@@ -155,6 +156,7 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .row-actions button, .icon-danger { display: grid; width: 27px; height: 27px; place-items: center; border: 1px solid transparent; border-radius: 5px; color: #87958a; background: transparent; }
 .row-actions button:hover { border-color: #3a4b3c; color: var(--green); background: #243126; }
 .row-actions button:disabled { opacity: .3; }
+.row-actions button.trade-block-active { border-color: #49634a; color: var(--green); background: #263a26; }
 .inline-input { width: 67px; padding: 5px; font-size: 10px; }
 .inline-select { width: 60px; padding: 5px; font-size: 10px; }
 .dead-list { display: flex; flex-direction: column; }
@@ -295,6 +297,14 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .trade-status.accepted { border-color: #48613a; color: #b9e798; }
 .trade-status.declined { border-color: #70443e; color: #e7a59d; }
 .trade-status.completed { border-color: #3a5b63; color: #92cbe0; }
+.trade-block-list { display: flex; flex-direction: column; }
+.trade-block-player { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 11px 0; border-top: 1px solid #2b382d; }
+.trade-block-player-name { display: flex; align-items: center; gap: 9px; min-width: 190px; }
+.trade-block-player-name b, .trade-block-player-name small { display: block; }
+.trade-block-player-name b { color: #e0e9e1; font-size: 11px; }
+.trade-block-player-name small { margin-top: 4px; color: #849186; font-size: 9px; }
+.trade-block-details { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px 18px; color: #aab6ab; font-size: 10px; }
+.trade-block-details span:first-child { color: #b9e798; font-family: var(--mono); }
 
 .commissioner-banner { display: flex; align-items: center; gap: 14px; padding: 18px 21px; border: 1px solid #51462e; border-radius: 10px; background: linear-gradient(110deg, #332d20, #1e261d); }
 .commissioner-banner .metric-icon { margin: 0; width: 42px; height: 42px; }
@@ -457,4 +467,6 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
   .nav-item { font-size: 7px; }
   .settings-grid { grid-template-columns: 1fr; }
   .team-stats { flex-wrap: wrap; }
+  .trade-block-player { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .trade-block-details { justify-content: flex-start; }
 }

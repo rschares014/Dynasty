@@ -17,6 +17,7 @@ export interface Player {
   taggedSeason?: number;
   tagEligible?: boolean;
   waiverTagged?: boolean;
+  onTradeBlock?: boolean;
 }
 
 export interface DeadContract {
