@@ -79,6 +79,7 @@ export interface League {
   sleeperDraftOrderType?: "linear" | "snake";
   sleeperScoringSettings?: Record<string, number>;
   sleeperProjectionSeason?: string;
+  sleeperProjectionPointsAvailable?: boolean;
   sleeperProjectionWeek?: number;
   sleeperProjectionSeasonType?: string;
   contractLockAt: string;
@@ -92,11 +93,12 @@ export interface PoolPlayer {
   position: Position;
   nflTeam: string;
   adp: number;
+  searchRank?: number;
   rookie: boolean;
   matchTeamId?: string;
-  projectedPointsPpr?: number;
-  projectedPointsHalfPpr?: number;
-  projectedPointsStandard?: number;
+  projectedSeasonPointsPpr?: number;
+  projectedSeasonPointsHalfPpr?: number;
+  projectedSeasonPointsStandard?: number;
 }
 
 export interface Bid {

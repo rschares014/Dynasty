@@ -34,7 +34,12 @@ type SleeperPlayerData = {
   years_exp?: number;
   status?: string;
 };
-type SleeperProjectionData = { pts_ppr?: number; pts_half_ppr?: number; pts_std?: number };
+type SleeperProjectionData = {
+  pts_ppr?: number;
+  pts_half_ppr?: number;
+  pts_std?: number;
+  adp_ppr?: number;
+};
 type SleeperLeagueUser = { user_id: string; username?: string; display_name?: string };
 type SleeperLeagueRoster = {
   roster_id: number;
@@ -69,6 +74,7 @@ type SleeperTransaction = {
   settings?: { waiver_bid?: number | null };
 };
 type ProjectionScoring = "ppr" | "halfPpr" | "standard";
+type PoolSort = "adp" | ProjectionScoring;
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null, pickOrder: [], currentPickIndex: 0, awardedPlayers: [] };
@@ -90,6 +96,23 @@ const findSleeperUser = (users: SleeperLeagueUser[], team: Team) => {
 };
 const sleeperPlayerName = (player: SleeperPlayerData) =>
   player.full_name?.trim() || [player.first_name, player.last_name].filter(Boolean).join(" ").trim();
+const projectionPoints = (player: PoolPlayer, scoring: ProjectionScoring) =>
+  scoring === "ppr" ? player.projectedSeasonPointsPpr
+    : scoring === "halfPpr" ? player.projectedSeasonPointsHalfPpr
+      : player.projectedSeasonPointsStandard;
+const sortByProjection = (players: PoolPlayer[], scoring: ProjectionScoring) =>
+  players.sort((a, b) => {
+    const aPoints = projectionPoints(a, scoring);
+    const bPoints = projectionPoints(b, scoring);
+    if (typeof aPoints !== "number") return typeof bPoints !== "number" ? a.name.localeCompare(b.name) : 1;
+    if (typeof bPoints !== "number") return -1;
+    return bPoints - aPoints || a.name.localeCompare(b.name);
+  });
+const projectionScoringLabel = (scoring: ProjectionScoring) =>
+  scoring === "halfPpr" ? "Half-PPR" : scoring === "standard" ? "Standard" : "PPR";
+const playerAdp = (player: PoolPlayer) =>
+  player.adp < 999 ? player.adp : player.searchRank ?? player.adp;
+const displayAdp = (rank: number) => rank <= 5000 ? rank : "—";
 const money = (amount: number) => `$${amount.toLocaleString()}`;
 const validSleeperNumber = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -600,14 +623,28 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
   const [query, setQuery] = useState("");
   const [position, setPosition] = useState("All");
   const [filter, setFilter] = useState<"all" | "rookie" | "watchlist">("all");
+  const [poolSort, setPoolSort] = useState<PoolSort>("adp");
   const [waiverBid, setWaiverBid] = useState(1);
+  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season);
+  const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
+  const pointsSort = poolSort === "adp" ? "ppr" : poolSort;
   const availablePlayers = useMemo(() => pool.filter((player) => marketPositions.includes(player.position)), [pool]);
-  const filtered = useMemo(() => availablePlayers.filter((player) =>
-    (position === "All" || player.position === position) &&
-    (filter !== "rookie" || player.rookie) &&
-    (filter !== "watchlist" || player.id in watchlist) &&
-    `${player.name} ${player.nflTeam}`.toLowerCase().includes(query.toLowerCase()),
-  ), [availablePlayers, position, filter, watchlist, query]);
+  const filtered = useMemo(() => {
+    const players = availablePlayers.filter((player) =>
+      (position === "All" || player.position === position) &&
+      (filter !== "rookie" || player.rookie) &&
+      (filter !== "watchlist" || player.id in watchlist) &&
+      `${player.name} ${player.nflTeam}`.toLowerCase().includes(query.toLowerCase()),
+    );
+    if (poolSort !== "adp") return hasCurrentSeasonProjections
+      ? sortByProjection(players, poolSort)
+      : players.sort((a, b) => a.name.localeCompare(b.name));
+    return players.sort((a, b) =>
+      (hasCurrentSeasonData ? playerAdp(a) : a.searchRank ?? a.adp) -
+        (hasCurrentSeasonData ? playerAdp(b) : b.searchRank ?? b.adp) ||
+      a.name.localeCompare(b.name),
+    );
+  }, [availablePlayers, position, filter, watchlist, query, poolSort, hasCurrentSeasonData, hasCurrentSeasonProjections]);
   const toggleWatch = (player: PoolPlayer) => void run(async () => {
     if (!db) return;
     const players = { ...watchlist };
@@ -638,9 +675,9 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
       transaction.delete(playerRef);
     });
   }, `${player.name} claimed on a one-year waiver contract.`);
-  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select></div>
-    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>Sleeper rank*</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{player.adp || "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
-    {!filtered.length && <tr><td colSpan={6}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*Sleeper’s player search rank is used as the available rank; it is not Sleeper ADP. Waiver claims use your bid as the one-year salary and do not include franchise-tag rights.</p></section></div>;
+  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select><select aria-label="Sort player pool" value={poolSort} onChange={(e) => setPoolSort(e.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option><option value="halfPpr">Sort: Half-PPR season points</option><option value="standard">Sort: Standard season points</option></select></div>
+    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>ADP*</th><th>{league.season} {projectionScoringLabel(pointsSort)} points</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}</td><td>{hasCurrentSeasonProjections ? formatPoints(projectionPoints(player, pointsSort)) : "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
+    {!filtered.length && <tr><td colSpan={7}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Refresh the player pool after new-season projections become available. Waiver claims use your bid as the one-year salary and do not include franchise-tag rights.</p></section></div>;
 }
 
 function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, canManageAllTeams, visible, run }: { league: League; teams: Team[]; pool: PoolPlayer[]; draft: DraftState; myTeam: Team | null; email: string; commissioner: boolean; canManageAllTeams: boolean; visible: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
@@ -652,6 +689,8 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   const [poolSort, setPoolSort] = useState<"adp" | ProjectionScoring>("adp");
   const [clock, setClock] = useState(Date.now());
   const auction = draft.auction;
+  const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season);
+  const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
   const decision = (auction as (Auction & { matchDecision?: string; matchOffer?: number; matchYears?: number }) | null);
   useEffect(() => {
     if (!auction?.biddingDeadline && !auction?.matchDeadline) return;
@@ -974,20 +1013,18 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   };
   const nominationPlayers = useMemo(() => {
     const search = playerSearch.trim().toLowerCase();
-    return pool
+    const players = pool
       .filter((player) => !draft.rookieOpen || (player.rookie && player.position !== "DB"))
-      .filter((player) => !search || `${player.name} ${player.position} ${player.nflTeam}`.toLowerCase().includes(search))
-      .sort((a, b) => {
-        if (poolSort === "adp") return a.adp - b.adp || a.name.localeCompare(b.name);
-        const key = poolSort === "ppr" ? "projectedPointsPpr"
-          : poolSort === "halfPpr" ? "projectedPointsHalfPpr" : "projectedPointsStandard";
-        const aPoints = a[key];
-        const bPoints = b[key];
-        if (typeof aPoints !== "number") return typeof bPoints !== "number" ? a.name.localeCompare(b.name) : 1;
-        if (typeof bPoints !== "number") return -1;
-        return bPoints - aPoints || a.name.localeCompare(b.name);
-      });
-  }, [pool, draft.rookieOpen, playerSearch, poolSort]);
+      .filter((player) => !search || `${player.name} ${player.position} ${player.nflTeam}`.toLowerCase().includes(search));
+    if (poolSort === "adp") return players.sort((a, b) =>
+      (hasCurrentSeasonData ? playerAdp(a) : a.searchRank ?? a.adp) -
+        (hasCurrentSeasonData ? playerAdp(b) : b.searchRank ?? b.adp) ||
+      a.name.localeCompare(b.name),
+    );
+    return hasCurrentSeasonProjections
+      ? sortByProjection(players, poolSort)
+      : players.sort((a, b) => a.name.localeCompare(b.name));
+  }, [pool, draft.rookieOpen, playerSearch, poolSort, hasCurrentSeasonData, hasCurrentSeasonProjections]);
   const teamName = (teamId: string) => teams.find((team) => team.id === teamId)?.name ?? "Unknown team";
   const stepAmount = Math.ceil(Math.max(league.bidIncrement, bidStep) / bidStep) * bidStep;
   const bidMinimum = (auction?.topBid.amount ?? 0) + stepAmount;
@@ -1011,11 +1048,13 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
         ? { className: "leading", text: "YOU'RE IN THE LEAD" }
         : { className: "trailing", text: "YOU ARE NOT LEADING" };
   const myCapSpace = myTeam ? league.salaryCap - capUsed(myTeam, league.season) : 0;
-  const projectionWeekLabel = league.sleeperProjectionWeek
-    ? `${league.sleeperProjectionSeasonType ?? "NFL"} Week ${league.sleeperProjectionWeek}`
-    : "Sleeper projections not synced";
-  const projectedPoints = (player: PoolPlayer) => poolSort === "ppr" ? player.projectedPointsPpr
-    : poolSort === "halfPpr" ? player.projectedPointsHalfPpr : player.projectedPointsStandard;
+  const projectionSeasonLabel = !hasCurrentSeasonData
+    ? `Season ${league.season} data not synced`
+    : hasCurrentSeasonProjections
+      ? `${league.season} season projections`
+      : `Season ${league.season} totals not available from Sleeper`;
+  const displayedScoring = poolSort === "adp" ? "ppr" : poolSort;
+  const projectedPoints = (player: PoolPlayer) => projectionPoints(player, displayedScoring);
   const ownCurrentPickIndex = myTeam ? roundPickOrder.indexOf(myTeam.id) : -1;
   const ownCurrentPickPending = ownCurrentPickIndex >= currentPickIndex;
   const myNextPick = myTeam?.picks.filter((pick) =>
@@ -1049,12 +1088,12 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       {auction.bids.length > 0 && <div className="bid-history"><span>Recent bids</span>{auction.bids.slice(-4).reverse().map((entry, index) => <span key={`${entry.at}-${index}`}>{teamName(entry.teamId)} <b>{money(entry.amount)}</b></span>)}</div>}
     </section> : <section className="panel nomination-panel">
       <div className="panel-heading"><div><p className="eyebrow">NOMINATE A PLAYER</p><h3>{draft.rookieOpen ? "Rookie pick board" : "Available player board"}</h3></div><span className="count-pill">{nominationPlayers.length} available</span></div>
-      <div className="nomination-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search name, position, or NFL team" value={playerSearch} onChange={(event) => setPlayerSearch(event.target.value)} /></div><select value={poolSort} onChange={(event) => setPoolSort(event.target.value as typeof poolSort)}><option value="adp">Sort: Sleeper rank*</option><option value="ppr">Sort: PPR points</option><option value="halfPpr">Sort: Half-PPR points</option><option value="standard">Sort: Standard points</option></select></div>
-      <p className="table-note">Weekly projections · {projectionWeekLabel}. *Sleeper’s player endpoint provides search rank, not true ADP; this rank is shown as a clearly labeled fallback.</p>
+      <div className="nomination-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search name, position, or NFL team" value={playerSearch} onChange={(event) => setPlayerSearch(event.target.value)} /></div><select value={poolSort} onChange={(event) => setPoolSort(event.target.value as typeof poolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option><option value="halfPpr">Sort: Half-PPR season points</option><option value="standard">Sort: Standard season points</option></select></div>
+      <p className="table-note">{projectionSeasonLabel}. Points are season totals; *search rank is used when Sleeper has no ADP for this season.</p>
       {nominationPlayers.length ? <div className="nomination-board">{nominationPlayers.map((player) => {
         const points = projectedPoints(player);
         return <button type="button" className={`nomination-player-row ${playerId === player.id ? "selected" : ""}`} key={player.id} onClick={() => setPlayerId(player.id)}>
-          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{player.adp <= 5000 ? `#${player.adp}` : "—"}<small>rank</small></span><span className="nomination-player-points">{typeof points === "number" ? points.toFixed(1) : "—"}<small>pts</small></span>
+          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}<small>ADP*</small></span><span className="nomination-player-points">{hasCurrentSeasonProjections && typeof points === "number" ? points.toFixed(1) : "—"}<small>{projectionScoringLabel(displayedScoring)} pts</small></span>
         </button>;
       })}</div> : <EmptyState title="No eligible players found" text={pool.length ? "Try another search." : "Ask the commissioner to refresh the Sleeper player pool."} />}
       {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) && <span className="muted">Your active roster is full.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
@@ -1426,45 +1465,63 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
   const updateTeam = (team: Team, values: Partial<Team>) => void run(async () => {
     await updateDoc(doc(database, "leagues", league.id, "teams", team.id), values);
   }, "Team details updated.");
-  const refreshPool = async () => {
+  const refreshPool = async (targetSeason = league.season) => {
     if (!sleeperId.trim()) throw new Error("Set a Sleeper league ID first.");
     setSyncing(true);
     try {
-      const [response, stateResponse] = await Promise.all([
+      const projectionSeason = String(targetSeason);
+      const projectionSeasonType = "regular";
+      const [response, seasonProjectionResponse] = await Promise.all([
         fetch("https://api.sleeper.app/v1/players/nfl"),
-        fetch("https://api.sleeper.app/v1/state/nfl"),
+        fetch(`https://api.sleeper.app/v1/projections/nfl/${projectionSeasonType}/${projectionSeason}`),
       ]);
       if (!response.ok) throw new Error(`Sleeper player request failed (${response.status}).`);
-      if (!stateResponse.ok) throw new Error(`Sleeper NFL state request failed (${stateResponse.status}).`);
-      const [source, nflState] = await Promise.all([
+      if (!seasonProjectionResponse.ok) throw new Error(`Sleeper ${projectionSeason} ADP request failed (${seasonProjectionResponse.status}).`);
+      const [source, seasonProjections] = await Promise.all([
         response.json() as Promise<Record<string, SleeperPlayerData>>,
-        stateResponse.json() as Promise<{ season?: string; season_type?: string; week?: number }>,
+        seasonProjectionResponse.json() as Promise<Record<string, SleeperProjectionData>>,
       ]);
-      const projectionSeason = String(nflState.season ?? "");
-      const projectionSeasonType = String(nflState.season_type ?? "");
-      const projectionWeek = Number(nflState.week);
-      if (!projectionSeason || !projectionSeasonType || !Number.isInteger(projectionWeek) || projectionWeek < 1) {
-        throw new Error("Sleeper returned an invalid current NFL season or week.");
+      const weeklyProjections = await Promise.all(Array.from({ length: 18 }, async (_, index) => {
+        const week = index + 1;
+        const projectionResponse = await fetch(`https://api.sleeper.app/v1/projections/nfl/${projectionSeasonType}/${projectionSeason}/${week}`);
+        if (!projectionResponse.ok) throw new Error(`Sleeper ${projectionSeason} Week ${week} projection request failed (${projectionResponse.status}).`);
+        return await projectionResponse.json() as Record<string, SleeperProjectionData>;
+      }));
+      const seasonTotals = new Map<string, Partial<Pick<PoolPlayer,
+        "projectedSeasonPointsPpr" | "projectedSeasonPointsHalfPpr" | "projectedSeasonPointsStandard"
+      >>>();
+      const pointFields = [
+        ["pts_ppr", "projectedSeasonPointsPpr"],
+        ["pts_half_ppr", "projectedSeasonPointsHalfPpr"],
+        ["pts_std", "projectedSeasonPointsStandard"],
+      ] as const;
+      for (const projections of weeklyProjections) {
+        for (const [id, projection] of Object.entries(projections)) {
+          for (const [sourceKey, totalKey] of pointFields) {
+            const points = validSleeperNumber(projection[sourceKey]);
+            if (points === undefined) continue;
+            const total = seasonTotals.get(id) ?? {};
+            total[totalKey] = (total[totalKey] ?? 0) + points;
+            seasonTotals.set(id, total);
+          }
+        }
       }
-      const projectionResponse = await fetch(`https://api.sleeper.app/v1/projections/nfl/${projectionSeasonType}/${projectionSeason}/${projectionWeek}`);
-      if (!projectionResponse.ok) throw new Error(`Sleeper projection request failed (${projectionResponse.status}).`);
-      const projections = await projectionResponse.json() as Record<string, SleeperProjectionData>;
       const players = Object.entries(source).flatMap(([id, player]) => {
         const pos = player.position === "DEF" ? "DEF" : player.position;
         const name = sleeperPlayerName(player);
         const rookie = player.years_exp === 0;
         if (!positions.includes(pos as typeof positions[number]) || player.status === "Inactive" || !name) return [];
-        const adp = Number(player.search_rank ?? 99999);
-        if (adp > 5000 && !rookie && pos !== "DEF") return [];
-        const projection = projections[id];
+        const searchRank = validSleeperNumber(player.search_rank) ?? 99999;
+        if (searchRank > 5000 && !rookie && pos !== "DEF") return [];
+        const seasonAdp = validSleeperNumber(seasonProjections[id]?.adp_ppr);
+        const adp = seasonAdp !== undefined && seasonAdp > 0 && seasonAdp < 999 ? seasonAdp : 99999;
+        const total = seasonTotals.get(id);
         return [{
-          id, name, position: pos as PoolPlayer["position"], nflTeam: player.team ?? "", adp, rookie,
-          ...(typeof projection?.pts_ppr === "number" && Number.isFinite(projection.pts_ppr) ? { projectedPointsPpr: projection.pts_ppr } : {}),
-          ...(typeof projection?.pts_half_ppr === "number" && Number.isFinite(projection.pts_half_ppr) ? { projectedPointsHalfPpr: projection.pts_half_ppr } : {}),
-          ...(typeof projection?.pts_std === "number" && Number.isFinite(projection.pts_std) ? { projectedPointsStandard: projection.pts_std } : {}),
+          id, name, position: pos as PoolPlayer["position"], nflTeam: player.team ?? "", adp, searchRank, rookie,
+          ...total,
         }];
       }).sort((a, b) => a.adp - b.adp);
-      const rankedPlayers = players.filter((player) => player.adp <= 5000).slice(0, 2000);
+      const rankedPlayers = players.filter((player) => player.searchRank <= 5000).slice(0, 2000);
       const rankedIds = new Set(rankedPlayers.map((player) => player.id));
       const selectedPlayers = [...rankedPlayers, ...players.filter((player) => (player.rookie || player.position === "DEF") && !rankedIds.has(player.id))];
       const rosteredIds = new Set(teams.flatMap((team) => team.players.map((player) => player.id)));
@@ -1491,10 +1548,10 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       await updateDoc(doc(database, "leagues", league.id), {
         sleeperLeagueId: sleeperId,
         sleeperProjectionSeason: projectionSeason,
+        sleeperProjectionPointsAvailable: seasonTotals.size > 0,
         sleeperProjectionSeasonType: projectionSeasonType,
-        sleeperProjectionWeek: projectionWeek,
       });
-      setNotice(`Imported ${refreshed.length.toLocaleString()} players and ${projectionSeasonType} Week ${projectionWeek} projections from Sleeper.`);
+      setNotice(`Imported ${refreshed.length.toLocaleString()} players and ${projectionSeason} season data from Sleeper.`);
     } finally { setSyncing(false); }
   };
   const syncRosters = async (targetSleeperId = sleeperId, notify = true) => {
@@ -1809,9 +1866,17 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
           picks: team.picks.filter((pick) => pick.season >= league.season + 1),
         });
       }
-      for (const player of expired) await setDoc(doc(database, "leagues", league.id, "pool", player.id), player);
-      await updateDoc(doc(database, "leagues", league.id), { season: league.season + 1, seasonStarted: false, sleeperDraftOrder: {} });
+      const nextSeason = league.season + 1;
+      await updateDoc(doc(database, "leagues", league.id), { season: nextSeason, seasonStarted: false, sleeperDraftOrder: {} });
       await setDoc(doc(database, "leagues", league.id, "draft", "current"), { ...emptyDraft, lastActorEmail: emailKey(user.email ?? "") });
+      if (sleeperId.trim()) {
+        try {
+          await refreshPool(nextSeason);
+        } catch (cause) {
+          setError(`Season advanced, but the ${nextSeason} player pool could not be refreshed: ${errorText(cause)}`);
+        }
+      }
+      for (const player of expired) await setDoc(doc(database, "leagues", league.id, "pool", player.id), player);
     }, "League advanced to the next season.");
   };
   const assignPicks = (team: Team) => void run(async () => {
@@ -1905,7 +1970,7 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
         </>}
       </div>}
     </section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked every five minutes while this commissioner account has the app open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Player pool rank is Sleeper search rank; ADP is not provided by Sleeper’s public players endpoint.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked every five minutes while this commissioner account has the app open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Refreshing the player pool loads the league season’s ADP and regular-season projections; search rank is used if ADP is unavailable.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SEASON OPERATIONS</p><h3>Advance league season</h3></div><CalendarDays size={19} className="muted-icon" /></div><p className="panel-description">Advance contracts by one season, release expired players, carry remaining deals forward, clear expired dead money, and reset the draft room. Only tagged, tag-eligible expirations are retained in the player pool with matching rights.</p><button className="danger-outline" onClick={advanceSeason}>Advance to season {league.season + 1}</button></section>
   </div>;
 }
