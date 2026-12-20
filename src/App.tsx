@@ -19,10 +19,12 @@ import {
   activeRosterCount, capUsed, hasRoomForPlayer,
 } from "./model";
 import type { Auction, DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
+import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
+import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
 type Tab = "overview" | "team" | "draft" | "market" | "trades" | "commissioner";
 type Member = { role: "owner" | "commissioner"; email: string };
-const positions = ["QB", "RB", "WR", "TE", "DEF", "K"] as const;
+const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null };
 const leagueCode = (value: string) => value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20);
 const emailKey = (email: string) => email.trim().toLowerCase();
@@ -198,7 +200,7 @@ export function App() {
         {tab === "draft" && <DraftRoom league={league} teams={teams} pool={pool} draft={draft} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
         {tab === "market" && <Market league={league} pool={pool} team={myTeam} email={email} watchlist={watchlist} run={run} />}
         {tab === "trades" && <TradesView league={league} teams={teams} trades={trades} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
-        {tab === "commissioner" && commissioner && <Commissioner league={league} teams={teams} user={user} run={run} setNotice={setNotice} />}
+        {tab === "commissioner" && commissioner && <Commissioner league={league} teams={teams} user={user} isCommissioner={commissioner} run={run} setNotice={setNotice} />}
         <footer className="footnote"><span>Dynasty League Manager</span><span>Changes sync live across your league</span></footer>
       </main>
     </div>
@@ -267,13 +269,13 @@ function TeamView({ league, team, commissioner, run }: { league: League; team: T
   };
   const cut = (player: Player) => {
     const players = team.players.filter((item) => item.id !== player.id);
-    const deadContracts = player.contractEndSeason >= league.season ? [...team.deadContracts, { playerId: player.id, playerName: player.name, position: player.position, nflTeam: player.nflTeam, salary: player.salary, endSeason: player.contractEndSeason, yearsRemaining: player.yearsRemaining, acquisition: player.acquisition, rookie: player.rookie, tagEligible: player.tagEligible, tagged: player.tagged }] : team.deadContracts;
+    const deadContracts = player.contractEndSeason >= league.season ? [...team.deadContracts, { playerId: player.id, playerName: player.name, position: player.position, nflTeam: player.nflTeam, salary: player.salary, endSeason: player.contractEndSeason, yearsRemaining: player.yearsRemaining, acquisition: player.acquisition, rookie: player.rookie, tagEligible: player.tagEligible, tagged: player.tagged, waiverTagged: player.waiverTagged }] : team.deadContracts;
     void saveTeam({ ...team, players, deadContracts });
   };
   const revive = (contractIndex: number) => {
     const dead = team.deadContracts[contractIndex];
     if (!dead) return;
-    const players = [...team.players, { id: dead.playerId, name: dead.playerName, position: dead.position, nflTeam: dead.nflTeam, salary: dead.salary, yearsRemaining: dead.yearsRemaining, contractEndSeason: dead.endSeason, status: "active" as const, acquisition: dead.acquisition, rookie: dead.rookie, tagEligible: dead.tagEligible, tagged: dead.tagged }];
+    const players = [...team.players, { id: dead.playerId, name: dead.playerName, position: dead.position, nflTeam: dead.nflTeam, salary: dead.salary, yearsRemaining: dead.yearsRemaining, contractEndSeason: dead.endSeason, status: "active" as const, acquisition: dead.acquisition, rookie: dead.rookie, tagEligible: dead.tagEligible, tagged: dead.tagged, waiverTagged: dead.waiverTagged }];
     void saveTeam({ ...team, players, deadContracts: team.deadContracts.filter((_, index) => index !== contractIndex) });
   };
   const updateStatus = (player: Player, status: PlayerStatus) => {
@@ -291,7 +293,7 @@ function TeamView({ league, team, commissioner, run }: { league: League; team: T
   const counts = { active: players.filter((p) => p.status === "active").length, IR: players.filter((p) => p.status === "IR").length, Taxi: players.filter((p) => p.status === "Taxi").length };
   return <div className="view-stack"><div className="team-summary"><div><p className="eyebrow">TEAM OVERVIEW</p><h2>{team.name}</h2><p>{team.ownerEmail}</p></div><div className="team-stats"><span>Cap space<strong>{money(league.salaryCap - capUsed(team, league.season))}</strong></span><span>Active roster<strong>{counts.active} / {league.rosterLimit}</strong></span><span>IR / Taxi<strong>{counts.IR}/{league.irLimit} · {counts.Taxi}/{league.taxiLimit}</strong></span></div></div>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">CONTRACTS & ROSTER</p><h3>Players under contract</h3></div><span className="count-pill">{players.length} players</span></div><div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Slot</th><th>Acquired</th><th>Salary</th><th>Years left</th><th>Contract through</th><th>Actions</th></tr></thead><tbody>
-      {players.map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.tagged && <span className="tag-pill">TAGGED</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={league.seasonStarted && !commissioner} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={player.tagged ? "Remove franchise tag" : "Franchise tag"} disabled={player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted} title={player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted ? "Tag rights are available for eligible contracts before the season starts" : player.tagged ? "Remove franchise tag" : "Franchise tag"} onClick={() => tag(player)}><Crown size={14} /></button><button title="Cut player" onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>)}
+      {players.map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.tagged && <span className="tag-pill">TAGGED</span>}{player.waiverTagged && <span className="waiver-tag-pill">WAIVER TAG</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={league.seasonStarted && !commissioner} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={player.tagged ? "Remove franchise tag" : "Franchise tag"} disabled={player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted} title={player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted ? "Tag rights are available for eligible contracts before the season starts" : player.tagged ? "Remove franchise tag" : "Franchise tag"} onClick={() => tag(player)}><Crown size={14} /></button><button title="Cut player" onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>)}
       {!players.length && <tr><td colSpan={8}><EmptyState title="No players on this roster" text="Players acquired through drafts or waivers appear here." /></td></tr>}
     </tbody></table></div></section>
     {team.deadContracts.length > 0 && <section className="panel"><div className="panel-heading"><div><p className="eyebrow">DEAD MONEY</p><h3>Cut-player cap obligations</h3></div><span className="count-pill">{money(team.deadContracts.filter((item) => item.endSeason >= league.season).reduce((sum, item) => sum + item.salary, 0))}</span></div><div className="dead-list">{team.deadContracts.map((contract, index) => <div className="dead-row" key={`${contract.playerId}-${index}`}><span><b>{contract.playerName}</b><small> through {contract.endSeason}</small></span><strong>{money(contract.salary)} / year</strong>{commissioner && <button className="quiet-button" onClick={() => revive(index)}>Undo cut</button>}</div>)}</div></section>}
@@ -586,7 +588,7 @@ function TradeAssets({ label, team, selectedPlayers, setSelectedPlayers, selecte
   return <div className="asset-list"><h4>{label}</h4>{team.players.filter((player) => player.status !== "cut").map((player) => <label className="asset-option" key={player.id}><input type="checkbox" checked={selectedPlayers.includes(player.id)} onChange={() => setSelectedPlayers(selectedPlayers.includes(player.id) ? selectedPlayers.filter((id) => id !== player.id) : [...selectedPlayers, player.id])} /><span>{player.name}<small>{player.position} · {money(player.salary)} · {player.yearsRemaining}y</small></span></label>)}<button className="text-button" onClick={() => setShowPicks(!showPicks)}><Award size={14} /> {showPicks ? "Hide draft picks" : "Add draft picks"}</button>{showPicks && picks.map(({ pick, index }) => <label className="asset-option" key={`${pick.season}-${pick.round}-${index}`}><input type="checkbox" checked={selectedPicks.includes(index)} onChange={() => setSelectedPicks(selectedPicks.includes(index) ? selectedPicks.filter((value) => value !== index) : [...selectedPicks, index])} /><span>{pick.season} Round {pick.round}<small>Originally {pick.originalTeamId}</small></span></label>)}</div>;
 }
 
-function Commissioner({ league, teams, user, run, setNotice }: { league: League; teams: Team[]; user: User; run: (action: () => Promise<void>, success?: string) => Promise<void>; setNotice: (notice: string) => void }) {
+function Commissioner({ league, teams, user, isCommissioner, run, setNotice }: { league: League; teams: Team[]; user: User; isCommissioner: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void>; setNotice: (notice: string) => void }) {
   const database = db;
   if (!database) return <EmptyState title="Firebase is not available" text="Reconnect the Firebase project and reload the app." />;
   const [sleeperId, setSleeperId] = useState(league.sleeperLeagueId);
@@ -596,7 +598,37 @@ function Commissioner({ league, teams, user, run, setNotice }: { league: League;
   const [selectedRosterId, setSelectedRosterId] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [csvFileName, setCsvFileName] = useState("");
+  const [csvRows, setCsvRows] = useState<ContractCsvRow[]>([]);
+  const [sleeperPlayers, setSleeperPlayers] = useState<SleeperMatchRecord[]>([]);
+  const [teamOverrides, setTeamOverrides] = useState<Record<string, string>>({});
+  const [playerOverrides, setPlayerOverrides] = useState<Record<number, string>>({});
+  const [playerSearch, setPlayerSearch] = useState<Record<number, string>>({});
+  const [csvBusy, setCsvBusy] = useState(false);
   const selectedRoster = teams.find((team) => team.id === selectedRosterId);
+  const csvTeamNames = useMemo(() => [...new Set(csvRows.map((row) => row.teamName))], [csvRows]);
+  const importPreview = useMemo(() => {
+    const teamByName = new Map(teams.map((team) => [normalizeTeamName(team.name), team.id]));
+    return csvRows.map((row) => {
+      const teamId = teamOverrides[normalizeTeamName(row.teamName)] ?? teamByName.get(normalizeTeamName(row.teamName));
+      const candidates = findSleeperMatches(row, sleeperPlayers);
+      const playerId = playerOverrides[row.rowNumber] ?? (candidates.length === 1 ? candidates[0].id : "");
+      const player = sleeperPlayers.find((candidate) => candidate.id === playerId);
+      return { row, teamId, candidates, player };
+    });
+  }, [csvRows, sleeperPlayers, teams, teamOverrides, playerOverrides]);
+  const unresolvedTeamNames = csvTeamNames.filter((name) =>
+    !teamOverrides[normalizeTeamName(name)] && !teams.some((team) => normalizeTeamName(team.name) === normalizeTeamName(name)),
+  );
+  const unresolvedPlayers = importPreview.filter((item) => !item.player);
+  const duplicateImports = new Set<string>();
+  const importKeys = new Set<string>();
+  for (const item of importPreview) {
+    if (!item.teamId || !item.player) continue;
+    const key = `${item.teamId}:${item.player.id}`;
+    if (importKeys.has(key)) duplicateImports.add(key);
+    importKeys.add(key);
+  }
   const allPicks = useMemo(() => {
     const seen = new Set<string>();
     return teams.flatMap((team) => team.picks).filter((pick) => {
@@ -618,6 +650,124 @@ function Commissioner({ league, teams, user, run, setNotice }: { league: League;
         rookieDraftAt: String(data.get("rookieDraftAt")), sleeperLeagueId: sleeperId,
       });
     }, "League settings saved.");
+  };
+  const loadContractCsv = async (file: File) => {
+    const rows = parseContractCsv(await file.text());
+    setCsvFileName(file.name);
+    setCsvRows(rows);
+    setSleeperPlayers([]);
+    setTeamOverrides({});
+    setPlayerOverrides({});
+    setPlayerSearch({});
+  };
+  const matchCsvToSleeper = async () => {
+    setCsvBusy(true);
+    try {
+      if (!csvRows.length) throw new Error("Choose and load a contract CSV first.");
+      const response = await fetch("https://api.sleeper.app/v1/players/nfl");
+      if (!response.ok) throw new Error(`Sleeper player request failed (${response.status}).`);
+      const source = await response.json() as Record<string, { full_name?: string; position?: string; team?: string; years_exp?: number }>;
+      const records = Object.entries(source).flatMap(([id, player]) => {
+        const position = player.position === "DEF" ? "DEF" : player.position;
+        if (!player.full_name || !positions.includes(position as typeof positions[number])) return [];
+        return [{
+          id,
+          name: player.full_name,
+          position: position as SleeperMatchRecord["position"],
+          nflTeam: player.team ?? "",
+          rookie: player.years_exp === 0,
+        }];
+      });
+      setSleeperPlayers(records);
+      setPlayerOverrides({});
+      setPlayerSearch({});
+      setNotice(`Loaded ${records.length.toLocaleString()} Sleeper player records for matching.`);
+    } finally {
+      setCsvBusy(false);
+    }
+  };
+  const importContracts = async () => {
+    if (!isCommissioner) throw new Error("Only the commissioner can import contracts.");
+    if (!csvRows.length || !sleeperPlayers.length) throw new Error("Load a CSV and match it to Sleeper before importing.");
+    if (unresolvedTeamNames.length || unresolvedPlayers.length || duplicateImports.size) {
+      throw new Error("Resolve every team and player match, and remove duplicate team/player rows, before importing.");
+    }
+    await runTransaction(database, async (transaction) => {
+      const teamRefs = teams.map((team) => doc(database, "leagues", league.id, "teams", team.id));
+      const teamRefById = new Map(teamRefs.map((ref) => [ref.id, ref]));
+      const snapshots = await Promise.all(teamRefs.map((ref) => transaction.get(ref)));
+      const liveTeams = new Map(snapshots.filter((snapshot) => snapshot.exists()).map((snapshot) => [snapshot.id, { id: snapshot.id, ...snapshot.data() } as Team]));
+      if (liveTeams.size !== teams.length) throw new Error("A team was removed while this CSV was being prepared. Reload and retry.");
+
+      for (const currentTeam of liveTeams.values()) {
+        const rows = importPreview.filter((item) => item.teamId === currentTeam.id);
+        if (!rows.length) continue;
+        let players = [...currentTeam.players];
+        let deadContracts = [...currentTeam.deadContracts];
+        for (const { row, player: sleeperPlayer } of rows) {
+          if (!sleeperPlayer) throw new Error(`No Sleeper match selected for ${row.playerName}.`);
+          const previousPlayer = players.find((player) => player.id === sleeperPlayer.id);
+          const previousDead = deadContracts.find((contract) => contract.playerId === sleeperPlayer.id);
+          const yearsRemaining = row.years;
+          const contractEndSeason = league.season + yearsRemaining - 1;
+          const shared = {
+            id: sleeperPlayer.id,
+            name: sleeperPlayer.name,
+            position: sleeperPlayer.position,
+            nflTeam: sleeperPlayer.nflTeam,
+            salary: row.salary,
+            yearsRemaining,
+            contractEndSeason,
+            acquisition: previousPlayer?.acquisition ?? previousDead?.acquisition ?? "sleeper" as const,
+            rookie: previousPlayer?.rookie ?? previousDead?.rookie ?? sleeperPlayer.rookie,
+            tagEligible: previousPlayer?.tagEligible ?? previousDead?.tagEligible ?? true,
+            tagged: previousPlayer?.tagged ?? previousDead?.tagged ?? false,
+            waiverTagged: row.waiverTag,
+          };
+          players = players.filter((player) => player.id !== sleeperPlayer.id);
+          deadContracts = deadContracts.filter((contract) => contract.playerId !== sleeperPlayer.id);
+          if (row.status === "roster") {
+            players.push({ ...shared, status: previousPlayer?.status && previousPlayer.status !== "cut" ? previousPlayer.status : "active" });
+          } else {
+            deadContracts.push({
+              playerId: shared.id,
+              playerName: shared.name,
+              position: shared.position,
+              nflTeam: shared.nflTeam,
+              salary: shared.salary,
+              endSeason: shared.contractEndSeason,
+              yearsRemaining: shared.yearsRemaining,
+              acquisition: shared.acquisition,
+              rookie: shared.rookie,
+              tagEligible: shared.tagEligible,
+              tagged: shared.tagged,
+              waiverTagged: shared.waiverTagged,
+            });
+          }
+        }
+        const teamRef = teamRefById.get(currentTeam.id);
+        if (!teamRef) throw new Error(`Could not locate the Firestore reference for ${currentTeam.name}.`);
+        transaction.update(teamRef, { players, deadContracts });
+      }
+    });
+    const rosteredPlayerIds = importPreview.flatMap((item) =>
+      item.row.status === "roster" && item.player ? [item.player.id] : [],
+    );
+    for (let i = 0; i < rosteredPlayerIds.length; i += 450) {
+      const batch = writeBatch(database);
+      rosteredPlayerIds.slice(i, i + 450).forEach((playerId) => {
+        batch.delete(doc(database, "leagues", league.id, "pool", playerId));
+      });
+      await batch.commit();
+    }
+    setNotice(`Imported ${csvRows.length.toLocaleString()} CSV contracts across ${csvTeamNames.length} teams.`);
+  };
+  const playerOptionsFor = (row: ContractCsvRow) => {
+    const query = normalizePlayerName(playerSearch[row.rowNumber] ?? row.playerName);
+    return sleeperPlayers
+      .filter((player) => !row.position || player.position === row.position)
+      .filter((player) => !query || normalizePlayerName(player.name).includes(query) || query.includes(normalizePlayerName(player.name)))
+      .slice(0, 40);
   };
   const addTeam = () => void run(async () => {
     if (!teamName.trim() || !ownerEmail.trim()) throw new Error("Enter a team name and owner email.");
@@ -721,7 +871,7 @@ function Commissioner({ league, teams, user, run, setNotice }: { league: League;
         });
         const removedContracts = team.players
           .filter((player) => !ids.includes(player.id) && player.contractEndSeason >= league.season)
-          .map((player) => ({ playerId: player.id, playerName: player.name, position: player.position, nflTeam: player.nflTeam, salary: player.salary, endSeason: player.contractEndSeason, yearsRemaining: player.yearsRemaining, acquisition: player.acquisition, rookie: player.rookie, tagEligible: player.tagEligible, tagged: player.tagged }));
+          .map((player) => ({ playerId: player.id, playerName: player.name, position: player.position, nflTeam: player.nflTeam, salary: player.salary, endSeason: player.contractEndSeason, yearsRemaining: player.yearsRemaining, acquisition: player.acquisition, rookie: player.rookie, tagEligible: player.tagEligible, tagged: player.tagged, waiverTagged: player.waiverTagged }));
         batch.update(doc(database, "leagues", league.id, "teams", team.id), {
           players,
           deadContracts: [...team.deadContracts, ...removedContracts],
@@ -805,6 +955,43 @@ function Commissioner({ league, teams, user, run, setNotice }: { league: League;
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TEAM ROSTER</p><h3>Teams & managers</h3></div><span className="count-pill">{teams.length} teams</span></div><div className="inline-form team-add-form"><input value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="Team name" /><input value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} type="email" placeholder="Manager email" /><input value={sleeperUsername} onChange={(e) => setSleeperUsername(e.target.value)} placeholder="Sleeper username (optional)" /><button className="primary" onClick={addTeam}><Plus size={15} /> Add team</button></div><div className="team-admin-list">{teams.map((team) => <div className="team-admin-row" key={team.id}><div className="team-admin-id"><div className="avatar">{team.name.slice(0, 1)}</div><span><b>{team.name}</b><small>{team.ownerEmail}</small></span></div><input aria-label="Sleeper username" placeholder="Sleeper username" defaultValue={team.sleeperUsername ?? ""} onBlur={(e) => e.target.value !== (team.sleeperUsername ?? "") && updateTeam(team, { sleeperUsername: e.target.value })} /><label className="max-pf">Max PF<input type="number" min="0" defaultValue={team.maxPF || ""} onBlur={(e) => Number(e.target.value) !== team.maxPF && updateTeam(team, { maxPF: Number(e.target.value) })} /></label><label className="check-label"><input type="checkbox" checked={team.isPlayoffTeam} onChange={(e) => updateTeam(team, { isPlayoffTeam: e.target.checked })} /> Playoff team</label><button className="quiet-button" onClick={() => renameTeam(team)}>Rename</button><button className="quiet-button" onClick={() => setSelectedRosterId(selectedRosterId === team.id ? "" : team.id)}>{selectedRosterId === team.id ? "Close roster" : "Manage roster"}</button><button className="quiet-button" onClick={() => assignPicks(team)}>Assign picks</button><button className="icon-danger" aria-label="Remove team" onClick={() => removeTeam(team)}><Trash2 size={15} /></button></div>)}</div></section>
     {selectedRoster && <section className="panel"><div className="panel-heading"><div><p className="eyebrow">COMMISSIONER ROSTER OVERRIDE</p><h3>{selectedRoster.name}</h3></div><button className="quiet-button" onClick={() => setSelectedRosterId("")}>Close</button></div><TeamView league={league} team={selectedRoster} commissioner={true} run={run} /></section>}
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>Draft pick ownership</h3></div><Award size={19} className="muted-icon" /></div>{allPicks.length ? allPicks.map((pick) => { const ownerId = teams.find((team) => team.picks.some((item) => item.season === pick.season && item.round === pick.round && item.originalTeamId === pick.originalTeamId && item.ownerTeamId === team.id))?.id ?? ""; const original = teams.find((team) => team.id === pick.originalTeamId)?.name ?? "Unknown"; return <div className="draft-toggle-row" key={`${pick.season}-${pick.round}-${pick.originalTeamId}`}><div><b>{pick.season} · Round {pick.round} · {original}</b><small>Current owner: {teams.find((team) => team.id === ownerId)?.name ?? "Unassigned"}</small></div><select value={ownerId} onChange={(e) => changePickOwner(pick, e.target.value)}><option value="" disabled>Unassigned</option>{teams.map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}</select></div>; }) : <EmptyState title="No draft picks assigned" text="Use “Assign picks” next to each team to create their three original-round picks." />}</section>
+    <section className="panel">
+      <div className="panel-heading"><div><p className="eyebrow">COMMISSIONER IMPORT</p><h3>Import contracts from CSV</h3></div><ClipboardList size={19} className="muted-icon" /></div>
+      <p className="panel-description">Load a CSV with TeamName, PlayerName, Pos, NFLTeam, Salary, Years, Roster status, and Waiver tag columns. Player names are matched to Sleeper records; blank positions are inferred from Sleeper. Existing players are updated, cut rows become dead contracts, and players omitted from the CSV are left unchanged.</p>
+      <div className="csv-import-controls">
+        <label className="csv-file-label">Contract CSV<input type="file" accept=".csv,text/csv" onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          if (!file) return;
+          void run(async () => {
+            setCsvBusy(true);
+            try { await loadContractCsv(file); } finally { setCsvBusy(false); }
+          }, "CSV loaded. Next, match player names to Sleeper.");
+        }} /></label>
+        {csvFileName && <span className="csv-filename">{csvFileName} · {csvRows.length} rows</span>}
+        <button className="quiet-button" disabled={csvBusy || !csvRows.length} onClick={() => void run(matchCsvToSleeper)}>{csvBusy ? "Loading…" : sleeperPlayers.length ? "Refresh Sleeper matches" : "Match names to Sleeper"}</button>
+      </div>
+      {csvRows.length > 0 && <div className="csv-import-review">
+        {sleeperPlayers.length > 0 && <>
+          <div className="csv-import-summary">
+            <span>{importPreview.filter((item) => item.player).length} / {csvRows.length} players matched</span>
+            <span>{unresolvedTeamNames.length} team names to map</span>
+            <span>{duplicateImports.size} duplicate team/player rows</span>
+          </div>
+          {unresolvedTeamNames.length > 0 && <div className="csv-unmatched-list"><b>Map CSV teams to league teams</b>{unresolvedTeamNames.map((name) => {
+            const key = normalizeTeamName(name);
+            return <label className="csv-match-row" key={key}><span>{name}</span><select value={teamOverrides[key] ?? ""} onChange={(event) => setTeamOverrides((current) => ({ ...current, [key]: event.target.value }))}><option value="">Select league team</option>{teams.map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}</select></label>;
+          })}</div>}
+          {unresolvedPlayers.length > 0 && <div className="csv-unmatched-list"><b>Resolve player matches ({unresolvedPlayers.length})</b>{unresolvedPlayers.slice(0, 30).map((item) => {
+            const row = item.row;
+            const options = playerOptionsFor(row);
+            const selectedId = playerOverrides[row.rowNumber] ?? (item.candidates.length === 1 ? item.candidates[0].id : "");
+            return <div className="csv-match-row" key={row.rowNumber}><span>{row.playerName} <small>Row {row.rowNumber}{row.position ? ` · ${row.position}` : ""}{item.candidates.length > 1 ? " · ambiguous name" : " · no exact match"}</small></span><div className="csv-player-picker"><input aria-label={`Search Sleeper players for ${row.playerName}`} value={playerSearch[row.rowNumber] ?? row.playerName} onChange={(event) => setPlayerSearch((current) => ({ ...current, [row.rowNumber]: event.target.value }))} placeholder="Search Sleeper names" /><select aria-label={`Choose Sleeper match for ${row.playerName}`} value={selectedId} onChange={(event) => setPlayerOverrides((current) => ({ ...current, [row.rowNumber]: event.target.value }))}><option value="">Select Sleeper player</option>{options.map((player) => <option key={player.id} value={player.id}>{player.name} · {player.position} · {player.nflTeam || "FA"}</option>)}</select></div></div>;
+          })}{unresolvedPlayers.length > 30 && <small>Only the first 30 unresolved rows are shown. Resolve them and continue with the remaining rows.</small>}</div>}
+          <div className="table-wrap csv-preview-table"><table><thead><tr><th>CSV team</th><th>CSV player</th><th>Sleeper match</th><th>Contract</th><th>Status</th></tr></thead><tbody>{importPreview.slice(0, 12).map(({ row, teamId, player }) => <tr key={row.rowNumber}><td>{teams.find((team) => team.id === teamId)?.name ?? row.teamName}</td><td>{row.playerName}</td><td>{player ? `${player.name} · ${player.position}` : "Needs match"}</td><td>${row.salary} · {row.years}y</td><td>{row.status === "cut" ? "Dead contract" : "Roster"}</td></tr>)}</tbody></table>{csvRows.length > 12 && <p className="table-note">Previewing 12 of {csvRows.length} rows.</p>}</div>
+          <button className="primary" disabled={csvBusy || unresolvedTeamNames.length > 0 || unresolvedPlayers.length > 0 || duplicateImports.size > 0} onClick={() => void run(importContracts)}>Import {csvRows.length} contracts</button>
+        </>}
+      </div>}
+    </section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username above before syncing rosters. Player pool rank is Sleeper search rank; ADP is not provided by Sleeper’s public players endpoint.</p><div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SEASON OPERATIONS</p><h3>Advance league season</h3></div><CalendarDays size={19} className="muted-icon" /></div><p className="panel-description">Advance contracts by one season, release expired players, carry remaining deals forward, clear expired dead money, and reset the draft room. Only tagged, tag-eligible expirations are retained in the player pool with matching rights.</p><button className="danger-outline" onClick={advanceSeason}>Advance to season {league.season + 1}</button></section>
   </div>;

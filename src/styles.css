@@ -132,6 +132,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .position-chip.TE { color: #b2a1e2; background: #332c4b; }
 .position-chip.DEF { color: #8ec2e2; background: #223b4a; }
 .position-chip.K { color: #b8c5cc; background: #343c42; }
+.position-chip.DB { color: #8ec2e2; background: #223b4a; }
 td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10px; }
 .tag-pill, .rookie-pill { padding: 3px 5px; border: 1px solid #544630; border-radius: 4px; color: #e6c876; background: #342d1e; font: 8px var(--mono); }
 .rookie-pill { border-color: #38543a; color: #b3e394; background: #243522; }
@@ -288,6 +289,21 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .setup-card .brand-mark { margin-bottom: 22px; }
 .setup-card ol { padding-left: 19px; color: #c2cec3; font-size: 11px; line-height: 2; }
 .setup-card .muted { margin-bottom: 0; }
+.csv-import-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.csv-file-label { display: flex; align-items: center; gap: 9px; color: #aab8ac; font-size: 11px; }
+.csv-file-label input { max-width: 290px; font-size: 10px; }
+.csv-filename { color: #a9d887; font: 10px var(--mono); }
+.csv-import-review { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; margin-top: 17px; }
+.csv-import-summary { display: flex; flex-wrap: wrap; gap: 8px; }
+.csv-import-summary span { padding: 6px 9px; border: 1px solid #354638; border-radius: 16px; color: #a8c996; background: #223021; font: 10px var(--mono); }
+.csv-unmatched-list { width: 100%; display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid #51462e; border-radius: 8px; background: #29261c; }
+.csv-unmatched-list > b { margin-bottom: 3px; color: #e8c66c; font-size: 11px; }
+.csv-match-row { display: grid; grid-template-columns: minmax(150px, .7fr) minmax(240px, 1.3fr); align-items: center; gap: 12px; padding-top: 8px; border-top: 1px solid #3c382a; color: #d3d9ce; font-size: 11px; }
+.csv-match-row small { display: block; margin-top: 4px; color: #958d76; font-size: 9px; }
+.csv-match-row select, .csv-player-picker input { width: 100%; min-width: 0; }
+.csv-player-picker { display: grid; grid-template-columns: 1fr 1.5fr; gap: 8px; }
+.csv-preview-table { width: 100%; }
+.waiver-tag-pill { padding: 3px 5px; border-radius: 4px; color: #b4c9f0; background: #273550; font: 8px var(--mono); white-space: nowrap; }
 
 @media (max-width: 1100px) {
   .sidebar { width: 215px; flex-basis: 215px; }
@@ -341,6 +357,8 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
   .team-admin-id { min-width: calc(100% - 35px); }
   .team-admin-row > input, .team-admin-row > .max-pf, .team-admin-row > .check-label, .team-admin-row > .quiet-button:nth-of-type(3) { display: none; }
   .team-add-form > input { min-width: 100%; }
+  .csv-match-row { grid-template-columns: 1fr; gap: 7px; }
+  .csv-player-picker { grid-template-columns: 1fr; }
   .trade-columns { grid-template-columns: 1fr; }
   .footnote { font-size: 8px; }
   .auth-page { grid-template-columns: 1fr; }

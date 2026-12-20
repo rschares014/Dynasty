@@ -1,4 +1,4 @@
-export type Position = "QB" | "RB" | "WR" | "TE" | "DEF" | "K";
+export type Position = "QB" | "RB" | "WR" | "TE" | "DEF" | "K" | "DB";
 export type PlayerStatus = "active" | "IR" | "Taxi" | "cut";
 export type Acquisition = "auction" | "rookie" | "waiver" | "sleeper";
 
@@ -15,6 +15,7 @@ export interface Player {
   rookie: boolean;
   tagged?: boolean;
   tagEligible?: boolean;
+  waiverTagged?: boolean;
 }
 
 export interface DeadContract {
@@ -29,6 +30,7 @@ export interface DeadContract {
   rookie: boolean;
   tagEligible?: boolean;
   tagged?: boolean;
+  waiverTagged?: boolean;
 }
 
 export interface DraftPick {

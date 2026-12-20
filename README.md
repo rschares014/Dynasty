@@ -35,10 +35,13 @@ Connect this repository to Netlify. The checked-in `netlify.toml` runs `npm run 
 - A trade proposal can include players and draft picks. The target manager accepts or declines; a commissioner finalizes accepted trades, and the app checks cap, active roster, IR, and Taxi limits before applying.
 - Rookie order is displayed by Max PF, with playoff teams indicated for tiebreak handling. The commissioner assigns or edits pick ownership.
 - Commissioners can rename teams, override any roster, undo cut-player transactions, clear rosters, edit pick ownership, schedule league dates, and advance seasons.
+- Commissioners can import contract CSVs using the `TeamName`, `PlayerName`, `Pos`, `NFLTeam`, `Salary`, `Years`, `Roster status`, and `Waiver tag` columns. The importer matches player names against Sleeper records, infers blank positions, and requires manual resolution of ambiguous or unmatched names and team names before writing. Roster rows update player contracts and are immediately removed from the available player pool; cut rows become dead contracts and remain eligible as free agents. Existing players not listed in the CSV are left unchanged.
 
 ## Sleeper notes
 
 Enter the league ID and each team’s Sleeper username in Commissioner settings. Roster sync preserves existing contract details and imports untracked players with a $0 placeholder contract for the commissioner to review. Sleeper’s public players endpoint provides search rank, not ADP; the player pool is ordered by search rank and explicitly labeled as such. Drafting a player from the pool removes that player from the available pool.
+
+The commissioner CSV importer reads files locally in the browser and fetches Sleeper’s public NFL player records to match names. It does not upload the CSV. Defensive backs (`DB`) are supported in addition to team defenses (`DEF`).
 
 ## Data/security setup
 
