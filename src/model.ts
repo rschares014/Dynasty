@@ -14,6 +14,7 @@ export interface Player {
   acquisition: Acquisition;
   rookie: boolean;
   tagged?: boolean;
+  taggedSeason?: number;
   tagEligible?: boolean;
   waiverTagged?: boolean;
 }
@@ -45,6 +46,7 @@ export interface Team {
   name: string;
   ownerEmail: string;
   sleeperUsername?: string;
+  franchiseTagsBySeason?: Record<string, string[]>;
   players: Player[];
   deadContracts: DeadContract[];
   picks: DraftPick[];
@@ -63,8 +65,12 @@ export interface League {
   irLimit: number;
   taxiLimit: number;
   bidIncrement: number;
-  matchHours: number;
+  matchMinutes?: number;
+  matchHours?: number;
   sleeperLeagueId: string;
+  sleeperProjectionSeason?: string;
+  sleeperProjectionWeek?: number;
+  sleeperProjectionSeasonType?: string;
   contractLockAt: string;
   freeAgentDraftAt: string;
   rookieDraftAt: string;
@@ -78,6 +84,9 @@ export interface PoolPlayer {
   adp: number;
   rookie: boolean;
   matchTeamId?: string;
+  projectedPointsPpr?: number;
+  projectedPointsHalfPpr?: number;
+  projectedPointsStandard?: number;
 }
 
 export interface Bid {
@@ -97,7 +106,13 @@ export interface Auction {
   matchTeamId?: string;
   matchingTeamId?: string;
   matchDeadline?: number;
+  biddingDeadline?: number;
   rookiePickOwnerId?: string;
+}
+
+export interface DraftAward {
+  teamId: string;
+  player: PoolPlayer;
 }
 
 export interface DraftState {
@@ -106,6 +121,9 @@ export interface DraftState {
   rookieComplete?: boolean;
   round: number;
   auction: Auction | null;
+  pickOrder?: string[];
+  currentPickIndex?: number;
+  awardedPlayers?: DraftAward[];
   lastActorEmail?: string;
 }
 
@@ -125,7 +143,7 @@ export interface Trade {
 
 export const capUsed = (team: Team, season: number) =>
   team.players
-    .filter((player) => player.status !== "cut")
+    .filter((player) => player.status !== "cut" && player.contractEndSeason >= season)
     .reduce((sum, player) => sum + player.salary, 0) +
   team.deadContracts
     .filter((contract) => contract.endSeason >= season)
