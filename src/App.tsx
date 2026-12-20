@@ -112,6 +112,9 @@ const formatPoints = (value: number | undefined) =>
 const capChangeText = (change: number) => `${change > 0 ? "+" : change < 0 ? "-" : ""}${money(Math.abs(change))}`;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
+const canBeFranchiseTagged = (player: Player) =>
+  player.acquisition !== "waiver" && player.tagEligible !== false && player.yearsRemaining === 1;
+const marketPositions: Player["position"][] = ["QB", "RB", "WR", "TE", "DEF", "K"];
 const fallbackRookieDraftOrder = (teams: Team[]) => [
   ...teams.filter((team) => !team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
   ...teams.filter((team) => team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
@@ -354,16 +357,12 @@ function AuthScreen() {
 function Overview({ league, teams, myTeam, draft, setTab }: { league: League; teams: Team[]; myTeam: Team | null; draft: DraftState; setTab: (tab: Tab) => void }) {
   const cap = myTeam ? capUsed(myTeam, league.season) : 0;
   const active = myTeam ? activeRosterCount(myTeam) : 0;
-  const leaders = [...teams].sort((a, b) => capUsed(a, league.season) - capUsed(b, league.season)).slice(0, 6);
-  const scoringSettings = Object.entries(league.sleeperScoringSettings ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const leaders = [...teams].sort((a, b) => capUsed(a, league.season) - capUsed(b, league.season));
   return <div className="view-stack">
     <section className="welcome-panel"><div><span className="welcome-kicker">LEAGUE SNAPSHOT</span><h2>{myTeam ? `Welcome back, ${myTeam.name}.` : "Your league is ready."}</h2><p>Manage contracts, make your cap count, and get ready for draft day.</p><button className="button-light" onClick={() => setTab("team")}>View my roster <ChevronDown size={15} /></button></div><div className="welcome-ball"><span>DYNASTY</span><Shield size={86} strokeWidth={1} /></div></section>
     <div className="metric-grid"><Metric label="My cap space" value={money(league.salaryCap - cap)} detail={`${money(cap)} committed of ${money(league.salaryCap)}`} icon={<CircleDollarSign />} accent="green" /><Metric label="Roster spots" value={`${active} / ${league.rosterLimit}`} detail={`${league.rosterLimit - active} active roster spots open`} icon={<Users />} accent="blue" /><Metric label="Teams" value={`${teams.length}`} detail="League managers" icon={<Shield />} accent="gold" /><Metric label="Draft room" value={draft.auction ? "LIVE" : draft.rookieOpen || draft.freeAgentOpen ? "OPEN" : "CLOSED"} detail={draft.auction ? `${draft.auction.player.name} is on the block` : "Rookie + free agent drafts"} icon={<Award />} accent="purple" /></div>
     <div className="content-grid"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">LEAGUE FINANCES</p><h3>Cap space leaderboard</h3></div><button className="quiet-button" onClick={() => setTab("team")}>My roster <ChevronDown size={14} /></button></div>{leaders.length ? <div className="leader-list">{leaders.map((team, index) => { const used = capUsed(team, league.season); const space = league.salaryCap - used; return <div className="leader-row" key={team.id}><span className="leader-rank">{String(index + 1).padStart(2, "0")}</span><div className="leader-team"><b>{team.name}</b><span>{activeRosterCount(team)} / {league.rosterLimit} active · {team.players.filter((p) => p.status === "IR").length} IR · {team.players.filter((p) => p.status === "Taxi").length} Taxi</span></div><div className="leader-bar"><i style={{ width: `${Math.min(100, used / league.salaryCap * 100)}%` }} /></div><strong>{money(space)}<small> available</small></strong></div>; })}</div> : <EmptyState title="No teams have been added" text="The commissioner can add teams and managers in settings." />}</section><section className="panel season-panel"><div className="panel-heading"><div><p className="eyebrow">SEASON TIMELINE</p><h3>League calendar</h3></div><CalendarDays size={20} className="muted-icon" /></div><ScheduleItem title="Contract lock" date={league.contractLockAt} /><ScheduleItem title="Rookie draft" date={league.rookieDraftAt} /><ScheduleItem title="Free agent draft" date={league.freeAgentDraftAt} /><button className="quiet-button" onClick={() => setTab("draft")}>Go to draft room <ChevronDown size={14} /></button></section></div>
-    <div className="sleeper-overview-grid">
-      <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER ROSTER DATA</p><h3>Season record and points</h3></div></div><div className="table-wrap"><table><thead><tr><th>Team</th><th>Record</th><th>PF</th><th>PA</th><th>Max PF</th></tr></thead><tbody>{teams.map((team) => <tr key={team.id}><td>{team.name}</td><td>{team.sleeperWins === undefined ? "—" : `${team.sleeperWins}-${team.sleeperLosses ?? 0}-${team.sleeperTies ?? 0}`}</td><td>{formatPoints(team.sleeperPointsFor)}</td><td>{formatPoints(team.sleeperPointsAgainst)}</td><td>{team.maxPF > 0 ? formatPoints(team.maxPF) : "—"}</td></tr>)}{!teams.length && <tr><td colSpan={5}>No league teams have been configured.</td></tr>}</tbody></table></div><p className="table-note">Record, points, and Max PF are imported from Sleeper’s current-season roster data.</p></section>
-      <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER LEAGUE DATA</p><h3>Scoring settings</h3></div></div>{scoringSettings.length ? <div className="sleeper-scoring-grid">{scoringSettings.map(([key, value]) => <div className="sleeper-scoring-item" key={key}><span>{key.replace(/_/g, " ")}</span><b>{value}</b></div>)}</div> : <p className="table-note">Scoring settings will appear after the commissioner syncs the Sleeper league.</p>}</section>
-    </div>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER ROSTER DATA</p><h3>Season record and points</h3></div></div><div className="table-wrap"><table><thead><tr><th>Team</th><th>Record</th><th>PF</th><th>PA</th><th>Max PF</th></tr></thead><tbody>{teams.map((team) => <tr key={team.id}><td>{team.name}</td><td>{team.sleeperWins === undefined ? "—" : `${team.sleeperWins}-${team.sleeperLosses ?? 0}-${team.sleeperTies ?? 0}`}</td><td>{formatPoints(team.sleeperPointsFor)}</td><td>{formatPoints(team.sleeperPointsAgainst)}</td><td>{team.maxPF > 0 ? formatPoints(team.maxPF) : "—"}</td></tr>)}{!teams.length && <tr><td colSpan={5}>No league teams have been configured.</td></tr>}</tbody></table></div><p className="table-note">Record, points, and Max PF are imported from Sleeper’s current-season roster data.</p></section>
   </div>;
 }
 
@@ -487,8 +486,10 @@ function TeamView({ league, teams, team: initialTeam, ownerTeam, commissioner, a
           ? currentlyTaggedIds.filter((id) => id !== currentPlayer.id)
           : [...new Set([...currentlyTaggedIds, currentPlayer.id])];
         if (!isTaggedThisSeason) {
-          if (currentPlayer.tagEligible === false || currentPlayer.yearsRemaining !== 1) {
-            throw new Error("Only eligible one-year contracts can be tagged.");
+          if (!canBeFranchiseTagged(currentPlayer)) {
+            throw new Error(currentPlayer.acquisition === "waiver"
+              ? "Players acquired through waivers cannot be franchise tagged."
+              : "Only eligible one-year contracts can be tagged.");
           }
           if (currentlyTaggedIds.length >= 3) {
             throw new Error("A team can tag no more than three players per season.");
@@ -540,12 +541,16 @@ function TeamView({ league, teams, team: initialTeam, ownerTeam, commissioner, a
       {players.map((player) => {
         const isTaggedThisSeason = player.tagged && (player.taggedSeason ?? league.season) === league.season;
         const tagLimitReached = taggedCount >= 3 && !tagIdsForSeason.has(player.id);
-        const tagDisabled = player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted || tagLimitReached;
-        const tagTitle = tagLimitReached
-          ? "Maximum of 3 franchise tags per team per season reached"
-          : player.tagEligible === false || player.yearsRemaining !== 1 || league.seasonStarted
-            ? "Tag rights are available for eligible one-year contracts before the season starts"
-            : isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag";
+        const tagDisabled = (!isTaggedThisSeason && !canBeFranchiseTagged(player)) || league.seasonStarted || tagLimitReached;
+        const tagTitle = isTaggedThisSeason
+          ? "Remove franchise tag"
+          : player.acquisition === "waiver"
+            ? "Players acquired through waivers cannot be franchise tagged"
+            : tagLimitReached
+              ? "Maximum of 3 franchise tags per team per season reached"
+              : !canBeFranchiseTagged(player) || league.seasonStarted
+                ? "Tag rights are available for eligible one-year contracts before the season starts"
+                : "Franchise tag";
         return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{isTaggedThisSeason && <span className="tag-pill">TAGGED</span>}{player.waiverTagged && <span className="waiver-tag-pill">WAIVER TAG</span>}{player.onTradeBlock && <span className="trade-block-pill">TRADE BLOCK</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} disabled={!canEditTeam} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={!canEditTeam || (league.seasonStarted && !commissioner)} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag"} disabled={!canEditTeam || tagDisabled} title={tagTitle} onClick={() => tag(player)}><Crown size={14} /></button><button className={player.onTradeBlock ? "trade-block-active" : ""} aria-label={player.onTradeBlock ? "Remove from trade block" : "Add to trade block"} aria-pressed={!!player.onTradeBlock} title={player.onTradeBlock ? "Remove from trade block" : "Add to trade block"} disabled={!canEditTeam} onClick={() => setTradeBlock(player)}><ArrowLeftRight size={14} /></button><button title="Cut player" disabled={!canEditTeam} onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>;
       })}
       {!players.length && <tr><td colSpan={8}><EmptyState title="No players on this roster" text="Players acquired through drafts or waivers appear here." /></td></tr>}
@@ -596,12 +601,13 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
   const [position, setPosition] = useState("All");
   const [filter, setFilter] = useState<"all" | "rookie" | "watchlist">("all");
   const [waiverBid, setWaiverBid] = useState(1);
-  const filtered = useMemo(() => pool.filter((player) =>
+  const availablePlayers = useMemo(() => pool.filter((player) => marketPositions.includes(player.position)), [pool]);
+  const filtered = useMemo(() => availablePlayers.filter((player) =>
     (position === "All" || player.position === position) &&
     (filter !== "rookie" || player.rookie) &&
     (filter !== "watchlist" || player.id in watchlist) &&
     `${player.name} ${player.nflTeam}`.toLowerCase().includes(query.toLowerCase()),
-  ), [pool, position, filter, watchlist, query]);
+  ), [availablePlayers, position, filter, watchlist, query]);
   const toggleWatch = (player: PoolPlayer) => void run(async () => {
     if (!db) return;
     const players = { ...watchlist };
@@ -632,7 +638,7 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
       transaction.delete(playerRef);
     });
   }, `${player.name} claimed on a one-year waiver contract.`);
-  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{pool.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{positions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select></div>
+  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select></div>
     <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>Sleeper rank*</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{player.adp || "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
     {!filtered.length && <tr><td colSpan={6}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*Sleeper’s player search rank is used as the available rank; it is not Sleeper ADP. Waiver claims use your bid as the one-year salary and do not include franchise-tag rights.</p></section></div>;
 }
