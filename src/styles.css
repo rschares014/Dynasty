@@ -223,6 +223,13 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .draft-summary span { color: #96a396; font-size: 9px; text-transform: uppercase; letter-spacing: .6px; }
 .draft-summary strong { color: #d7edc4; font: 700 18px var(--heading); }
 .draft-summary small { color: #7f8e81; font-size: 9px; }
+.draft-board-wrap { overflow-x: auto; }
+.draft-board { display: grid; gap: 7px; min-width: 1263px; }
+.draft-board-round { display: grid; gap: 7px; }
+.draft-board-pick { min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid #354439; border-radius: 7px; background: #1d2920; overflow-wrap: anywhere; }
+.draft-board-pick span { color: #96a396; font: 9px var(--mono); }
+.draft-board-pick b { font-size: 11px; }
+.draft-board-pick small { color: #b6f27d; font-size: 10px; }
 .auction-status-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 22px 12px; padding: 11px 13px; border: 1px solid #495348; border-radius: 7px; color: #cad3c9; background: #222c24; }
 .auction-status-banner b { font: 700 11px var(--mono); }
 .auction-status-banner span { color: #9aa79b; font-size: 10px; }

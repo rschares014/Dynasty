@@ -125,6 +125,11 @@ export interface Auction {
 export interface DraftAward {
   teamId: string;
   player: PoolPlayer;
+  rookiePick?: {
+    round: number;
+    index: number;
+    ownerTeamId: string;
+  };
 }
 
 export interface DraftState {

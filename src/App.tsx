@@ -20,6 +20,7 @@ import {
   activeRosterCount, capUsed, hasRoomForPlayer,
 } from "./model";
 import type { Auction, DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
+import { fallbackRookieDraftOrder, rookieDraftBoard, rookieDraftPicks } from "./draftBoard";
 import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
 import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
@@ -137,28 +138,8 @@ const errorText = (error: unknown) => {
 };
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
 const marketPositions: Player["position"][] = ["QB", "RB", "WR", "TE", "DEF", "K"];
-const fallbackRookieDraftOrder = (teams: Team[]) => [
-  ...teams.filter((team) => !team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
-  ...teams.filter((team) => team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
-];
-const rookieDraftOrder = (teams: Team[], season: number, round: number, league: League) => {
-  const fallbackOrder = fallbackRookieDraftOrder(teams);
-  const hasSleeperOrder = teams.some((team) => league.sleeperDraftOrder?.[team.id] !== undefined);
-  const originalTeams = hasSleeperOrder
-    ? [...teams].sort((a, b) =>
-      (league.sleeperDraftOrder?.[a.id] ?? Number.MAX_SAFE_INTEGER) -
-        (league.sleeperDraftOrder?.[b.id] ?? Number.MAX_SAFE_INTEGER) ||
-      a.id.localeCompare(b.id),
-    )
-    : fallbackOrder;
-  if (hasSleeperOrder && league.sleeperDraftOrderType === "snake" && round % 2 === 0) originalTeams.reverse();
-  return originalTeams.flatMap((originalTeam) => {
-    const pick = teams.flatMap((team) => team.picks).find((item) =>
-      item.season === season && item.round === round && item.originalTeamId === originalTeam.id,
-    );
-    return pick ? [pick.ownerTeamId] : [];
-  });
-};
+const rookieDraftOrder = (teams: Team[], season: number, round: number, league: League) =>
+  rookieDraftPicks(teams, season, round, league).map((pick) => pick.ownerTeamId);
 const maxAnnualSalary = (team: Team, league: League, term: number) => {
   const years = Number.isFinite(term) ? Math.floor(Math.max(1, Math.min(5, term))) : 1;
   return Math.max(0, Math.min(...Array.from({ length: years }, (_, offset) =>
@@ -1056,7 +1037,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       if (!hasRoomForPlayer(latest, league) || maxAnnualSalary(latest, league, term) < salary) throw new Error("Winner’s roster or cap is no longer eligible.");
       const currentPickOrder = currentDraft.pickOrder ?? [];
       const currentIndex = currentDraft.currentPickIndex ?? 0;
-      if (currentAuction.kind === "rookie" && currentPickOrder[currentIndex] !== currentAuction.rookiePickOwnerId) {
+      if (currentAuction.kind === "rookie" && (!currentAuction.rookiePickOwnerId || currentPickOrder[currentIndex] !== currentAuction.rookiePickOwnerId)) {
         throw new Error("The rookie pick order changed before the player could be awarded.");
       }
       transaction.update(teamRef, { players: [...latest.players, player] });
@@ -1064,7 +1045,13 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       transaction.update(draftRef, {
         auction: null,
         ...(currentAuction.kind === "rookie" ? { currentPickIndex: currentIndex + 1 } : {}),
-        awardedPlayers: [...(currentDraft.awardedPlayers ?? []), { teamId: winningTeam.id, player: currentAuction.player }],
+        awardedPlayers: [...(currentDraft.awardedPlayers ?? []), {
+          teamId: winningTeam.id,
+          player: currentAuction.player,
+          ...(currentAuction.kind === "rookie" ? {
+            rookiePick: { round: currentDraft.round, index: currentIndex, ownerTeamId: currentPickOrder[currentIndex] },
+          } : {}),
+        }],
         lastActorEmail: email,
       });
     });
@@ -1258,6 +1245,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
     (pick.round > draft.round || (pick.round === draft.round && ownCurrentPickPending)) &&
     pick.ownerTeamId === myTeam.id,
   ).sort((a, b) => a.round - b.round)[0];
+  const draftBoard = rookieDraftBoard(teams, league, draft);
   if (!visible) return null;
   return <div className="view-stack"><div className="draft-banner"><div><p className="eyebrow">DRAFT ROOM</p><h2>Make every pick count.</h2><p>Rookie draft runs first. Fill to {league.rosterLimit} active roster spots in free agency.</p></div><div className="draft-status"><span className={draft.rookieOpen ? "open-pill" : "closed-pill"}>{draft.rookieOpen ? "ROOKIE OPEN" : "ROOKIE CLOSED"}</span><span className={draft.freeAgentOpen ? "open-pill" : "closed-pill"}>{draft.freeAgentOpen ? "FREE AGENT OPEN" : "FREE AGENT CLOSED"}</span></div></div>
     <div className="draft-summary">
@@ -1265,6 +1253,17 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       <div><span>Max bid · {years}-year term</span><strong>{myTeam ? money(annualMaxBid) : "—"}</strong><small>Annual salary, limited by future cap</small></div>
       <div><span>Your next rookie pick</span><strong>{myTeam ? myNextPick ? `Round ${myNextPick.round}` : "No picks remaining" : "—"}</strong><small>{draft.rookieOpen ? `Round ${draft.round}: ${expectedPickerId ? teamName(expectedPickerId) : "round complete"} is on the clock` : "Rookie draft order"}</small></div>
     </div>
+    <section className="panel">
+      <div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>{league.season} draft board</h3></div></div>
+      <div className="draft-board-wrap"><div className="draft-board">
+        {draftBoard.map((round) => <div className="draft-board-round" key={round[0].round} style={{ gridTemplateColumns: `repeat(${round.length}, minmax(120px, 1fr))` }}>{round.map((pick) => <div className="draft-board-pick" key={pick.index}>
+          <span>Round {pick.round} · Pick {pick.index + 1}</span>
+          <b>{pick.ownerTeamId ? teamName(pick.ownerTeamId) : "Unassigned"}</b>
+          <small>{pick.player ? pick.player.name : pick.completed ? "Result unavailable" : "Not drafted"}</small>
+        </div>)}</div>)}
+      </div></div>
+      <p className="table-note">Each pick shows its owner and nominated player. Older awards without pick tracking may show result unavailable. The board resets for the new season.</p>
+    </section>
     {auction ? <section className="auction-card"><div className="auction-heading"><div><p className="eyebrow">{auction.kind === "rookie" ? "ROOKIE AUCTION" : "FREE AGENT AUCTION"} · {auction.status.toUpperCase()}</p><h3>{auction.player.name}{auction.player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</h3><span>{auction.player.position} · {auction.player.nflTeam || "NFL team not listed"}</span></div><div className="auction-price"><span>{decision?.matchDecision === "matched" ? "MATCHED AT" : auction.bids.length ? "TOP BID" : "OPENING BID"}</span><strong>{money(decision?.matchOffer ?? auction.topBid.amount)}</strong><small>{auction.bids.length ? teamName(auction.topBid.teamId) : "No bids yet"}</small></div></div>
       <div className={`auction-status-banner ${boardStatus.className}`}><b>{boardStatus.text}</b><span>{auction.bids.length ? `${teamName(auction.topBid.teamId)} leads at ${money(auction.topBid.amount)} / year` : holdsMatchRights ? "You may match another team's offer after bidding closes." : "Be the first to bid."}</span></div>
       {auction.status === "bidding" && <div className="auction-clock"><span>BIDDING CLOSES IN</span><strong>{secondsLeft(auction.biddingDeadline)}s</strong><small>Starts at 20 seconds; each valid bid resets it to 10.</small></div>}
