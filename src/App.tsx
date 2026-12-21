@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, FormEvent, SetStateAction } from "react";
 import {
-  addDoc, collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, runTransaction,
+  addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, onSnapshot, runTransaction,
   setDoc, updateDoc, writeBatch,
 } from "firebase/firestore";
 import {
@@ -122,7 +122,15 @@ const sleeperScoringSettings = (value: unknown): Record<string, number> => {
 const formatPoints = (value: number | undefined) =>
   value === undefined ? "—" : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const capChangeText = (change: number) => `${change > 0 ? "+" : change < 0 ? "-" : ""}${money(Math.abs(change))}`;
-const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
+const errorText = (error: unknown) => {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = String(error.code);
+    if (code === "resource-exhausted" || code === "QuotaExceededError") {
+      return "Firestore quota exceeded. Wait for the daily quota to reset or upgrade the Firebase plan.";
+    }
+  }
+  return error instanceof Error ? error.message : "Something went wrong.";
+};
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
 const marketPositions: Player["position"][] = ["QB", "RB", "WR", "TE", "DEF", "K"];
 const fallbackRookieDraftOrder = (teams: Team[]) => [
@@ -678,7 +686,7 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
         },
       });
       transaction.update(playerRef, {
-        matchTeamId: isTagged ? "" : currentTeam.id,
+        matchTeamId: isTagged ? deleteField() : currentTeam.id,
         ...(currentPlayer.tagEligibleTeamId ? {} : { tagEligibleTeamId: currentTeam.id }),
       });
     });

@@ -81,7 +81,10 @@ service cloud.firestore {
            resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', '')) != '' &&
            ownsTeam(leagueId, resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))) &&
            request.resource.data.get('tagEligibleTeamId', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))) == resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', '')) &&
-           request.resource.data.get('matchTeamId', '') in ['', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))]);
+           (
+             !('matchTeamId' in request.resource.data) ||
+             request.resource.data.matchTeamId in ['', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))]
+           ));
         allow delete: if member(leagueId);
       }
 
