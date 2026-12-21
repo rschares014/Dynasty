@@ -121,6 +121,8 @@ const sleeperScoringSettings = (value: unknown): Record<string, number> => {
 };
 const formatPoints = (value: number | undefined) =>
   value === undefined ? "—" : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const localDateKey = (date = new Date()) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const capChangeText = (change: number) => `${change > 0 ? "+" : change < 0 ? "-" : ""}${money(Math.abs(change))}`;
 const errorText = (error: unknown) => {
   if (error && typeof error === "object" && "code" in error) {
@@ -1849,8 +1851,11 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
     lastTradedPicksSnapshot.current = null;
     lastLeagueSettingsSnapshot.current = null;
     let active = true;
+    const lastSyncStorageKey = `dynasty-last-sleeper-auto-sync:${league.id}`;
+    const shouldRunDailySync = () => localStorage.getItem(lastSyncStorageKey) !== localDateKey();
     const checkSleeper = async () => {
-      if (!active || autoSyncInProgress.current || document.visibilityState !== "visible") return;
+      if (!active || autoSyncInProgress.current || document.visibilityState !== "visible" || !shouldRunDailySync()) return;
+      localStorage.setItem(lastSyncStorageKey, localDateKey());
       autoSyncInProgress.current = true;
       try {
         const [rostersResponse, tradedPicksResponse, leagueResponse] = await Promise.all([
@@ -1901,15 +1906,25 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
         if (active) setAutoSyncLastCheckedAt(Date.now());
       }
     };
+    let midnightTimer: number;
+    const scheduleNextMidnight = () => {
+      window.clearTimeout(midnightTimer);
+      const now = new Date();
+      const nextMidnight = new Date(now);
+      nextMidnight.setHours(24, 0, 0, 0);
+      midnightTimer = window.setTimeout(() => {
+        void checkSleeper();
+        scheduleNextMidnight();
+      }, nextMidnight.getTime() - now.getTime());
+    };
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") void checkSleeper();
     };
-    void checkSleeper();
-    const interval = window.setInterval(() => void checkSleeper(), 5 * 60 * 1000);
+    scheduleNextMidnight();
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       active = false;
-      window.clearInterval(interval);
+      window.clearTimeout(midnightTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [isCommissioner, league.id, league.season, league.sleeperLeagueId, sleeperTeamLinks]);
@@ -2068,7 +2083,7 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
         </>}
       </div>}
     </section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked every five minutes while this commissioner account has the app open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Refreshing the player pool loads the league season’s ADP and regular-season projections; search rank is used if ADP is unavailable.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked once per day at midnight while this commissioner account is open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Refreshing the player pool loads the league season’s ADP and regular-season projections; search rank is used if ADP is unavailable.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SEASON OPERATIONS</p><h3>Advance league season</h3></div><CalendarDays size={19} className="muted-icon" /></div><p className="panel-description">Advance contracts by one season, release expired players, carry remaining deals forward, clear expired dead money, and reset the draft room. Only tagged, tag-eligible expirations are retained in the player pool with matching rights.</p><button className="danger-outline" onClick={advanceSeason}>Advance to season {league.season + 1}</button></section>
   </div>;
 }
