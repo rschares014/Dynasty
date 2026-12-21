@@ -117,6 +117,9 @@ export interface Auction {
   topBid: Bid;
   matchTeamId?: string;
   matchingTeamId?: string;
+  matchDecision?: "matched" | "declined";
+  matchOffer?: number;
+  matchYears?: number;
   matchDeadline?: number;
   biddingDeadline?: number;
   rookiePickOwnerId?: string;

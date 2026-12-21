@@ -20,6 +20,28 @@ service cloud.firestore {
         get(/databases/$(database)/documents/leagues/$(leagueId)/teams/$(teamId)).data.ownerEmail == request.auth.token.email;
     }
 
+    function validRookieAdvance(oldDraft, nextDraft) {
+      let index = oldDraft.get('currentPickIndex', 0);
+      let order = oldDraft.get('pickOrder', []);
+      let sameSettings = nextDraft.get('rookieComplete', false) == oldDraft.get('rookieComplete', false) &&
+        nextDraft.get('rookieOpen', false) == oldDraft.get('rookieOpen', false) &&
+        nextDraft.get('freeAgentOpen', false) == oldDraft.get('freeAgentOpen', false);
+      return index < order.size() && (
+        (nextDraft.round == oldDraft.round &&
+          nextDraft.get('pickOrder', []) == order &&
+          nextDraft.get('currentPickIndex', 0) == index + 1 &&
+          (sameSettings ||
+            (index + 1 == order.size() && oldDraft.round == 3 &&
+              nextDraft.get('rookieComplete', false) == true &&
+              nextDraft.get('rookieOpen', false) == false &&
+              nextDraft.get('freeAgentOpen', false) == false))) ||
+        (index + 1 == order.size() && oldDraft.round < 3 &&
+          nextDraft.round == oldDraft.round + 1 &&
+          nextDraft.get('currentPickIndex', 0) == 0 &&
+          nextDraft.get('pickOrder', []) is list && sameSettings)
+      );
+    }
+
     function validDraftAward(leagueId) {
       let auction = resource.data.get('auction', null);
       let oldAwards = resource.data.get('awardedPlayers', []);
@@ -39,10 +61,15 @@ service cloud.firestore {
         award.player.id == auction.player.id &&
         (
           (auction.kind == 'rookie' &&
-            request.resource.data.get('currentPickIndex', 0) == resource.data.get('currentPickIndex', 0) + 1 &&
-            resource.data.get('pickOrder', [])[resource.data.get('currentPickIndex', 0)] == auction.rookiePickOwnerId) ||
+            resource.data.get('pickOrder', [])[resource.data.get('currentPickIndex', 0)] == auction.rookiePickOwnerId &&
+            validRookieAdvance(resource.data, request.resource.data)) ||
           (auction.kind == 'freeAgent' &&
-            request.resource.data.get('currentPickIndex', 0) == resource.data.get('currentPickIndex', 0))
+            request.resource.data.get('currentPickIndex', 0) == resource.data.get('currentPickIndex', 0) &&
+            request.resource.data.get('round', 1) == resource.data.get('round', 1) &&
+            request.resource.data.get('pickOrder', []) == resource.data.get('pickOrder', []) &&
+            request.resource.data.get('rookieComplete', false) == resource.data.get('rookieComplete', false) &&
+            request.resource.data.get('rookieOpen', false) == resource.data.get('rookieOpen', false) &&
+            request.resource.data.get('freeAgentOpen', false) == resource.data.get('freeAgentOpen', false))
         ) &&
         exists(poolPath) &&
         !existsAfter(poolPath) &&
@@ -96,7 +123,7 @@ service cloud.firestore {
            request.resource.data.lastActorEmail == request.auth.token.email &&
            (
              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail']) ||
-             (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail', 'awardedPlayers', 'currentPickIndex']) &&
+             (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['auction', 'lastActorEmail', 'awardedPlayers', 'currentPickIndex', 'round', 'pickOrder', 'rookieComplete', 'rookieOpen', 'freeAgentOpen']) &&
               validDraftAward(leagueId))
            ));
       }

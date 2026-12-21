@@ -19,8 +19,9 @@ import { auth, db, firebaseConfigured } from "./firebase";
 import {
   activeRosterCount, capUsed, hasRoomForPlayer,
 } from "./model";
-import type { Auction, DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
+import type { DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
 import { fallbackRookieDraftOrder, rookieDraftBoard, rookieDraftPicks } from "./draftBoard";
+import { advanceRookiePick, auctionAward, closeAuction } from "./auction";
 import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
 import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
@@ -870,7 +871,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
     league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
   const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
-  const decision = (auction as (Auction & { matchDecision?: string; matchOffer?: number; matchYears?: number }) | null);
+  const decision = auction;
   useEffect(() => {
     if (!auction?.biddingDeadline && !auction?.matchDeadline) return;
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
@@ -897,6 +898,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       const player = { id: playerSnap.id, ...playerSnap.data() } as PoolPlayer;
       if (currentDraft.auction) throw new Error("Another player is already on the block.");
       if (!hasRoomForPlayer(currentTeam, league)) throw new Error("Your active roster is full.");
+      if (maxAnnualSalary(currentTeam, league, 1) < 1) throw new Error("You need at least $1 of cap space to nominate a player.");
       const pickOrder = currentDraft.pickOrder?.length ? currentDraft.pickOrder : rookieDraftOrder(teams, league.season, currentDraft.round, league);
       const pickIndex = currentDraft.currentPickIndex ?? 0;
       if (kind === "rookie" && pickOrder[pickIndex] !== currentTeam.id) throw new Error(`It is ${teams.find((item) => item.id === pickOrder[pickIndex])?.name ?? "another team's"} turn to nominate.`);
@@ -952,7 +954,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       });
     });
   }, "Bid placed.");
-  const closeBidding = (automatic = false) => void run(async () => {
+  const closeBidding = (automatic = false) => run(async () => {
     if (!db || !auction) return;
     const database = db;
     await runTransaction(database, async (transaction) => {
@@ -969,15 +971,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
         if (automatic) return;
         throw new Error("The bidding clock is still running.");
       }
-      if (!currentAuction.bids.length) {
-        transaction.update(draftRef, { auction: null, lastActorEmail: email });
-        return;
-      }
-      const rightHolder = currentAuction.matchTeamId || currentAuction.rookiePickOwnerId;
-      const nextAuction: Auction = rightHolder && rightHolder !== currentAuction.topBid.teamId
-        ? { ...currentAuction, status: "matching", matchingTeamId: rightHolder, matchDeadline: Date.now() + (league.matchMinutes ?? 5) * 60 * 1000 }
-        : { ...currentAuction, status: "matching", matchingTeamId: "", matchDeadline: Date.now() };
-      transaction.update(draftRef, { auction: nextAuction, lastActorEmail: email });
+      transaction.update(draftRef, { auction: closeAuction(currentAuction, league.matchMinutes ?? 5, Date.now()), lastActorEmail: email });
     });
   }, automatic ? undefined : "Bidding closed.");
   const resolveMatch = (accept: boolean) => void run(async () => {
@@ -994,33 +988,22 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       const currentTeam = { id: teamSnap.id, ...teamSnap.data() } as Team;
       if (!currentAuction || currentAuction.status !== "matching" || currentAuction.matchingTeamId !== currentTeam.id || currentAuction.player.id !== auction.player.id) throw new Error("You no longer hold these match rights.");
       if (currentAuction.matchDeadline && currentAuction.matchDeadline < Date.now()) throw new Error("The matching deadline has passed.");
-      if ((currentAuction as Auction & { matchDecision?: string }).matchDecision) throw new Error("A match decision has already been recorded.");
+      if (currentAuction.matchDecision) throw new Error("A match decision has already been recorded.");
       const offer = Math.round(currentAuction.topBid.amount * (currentAuction.kind === "rookie" ? 0.9 : 1) * 100) / 100;
       const contractYears = currentAuction.topBid.years ?? 1;
       if (accept && maxAnnualSalary(currentTeam, league, contractYears) < offer) throw new Error("You do not have enough cap space over the contract term to match.");
       transaction.update(draftRef, { auction: { ...currentAuction, matchingTeamId: currentTeam.id, matchDecision: accept ? "matched" : "declined", matchOffer: offer, matchYears: contractYears }, lastActorEmail: email });
     });
   }, accept ? "Offer matched." : "Match declined.");
-  const complete = (automatic = false) => void run(async () => {
+  const complete = (automatic = false) => run(async () => {
     if (!db || !auction) return;
     const database = db;
-    const winnerTeamId = (auction as Auction & { matchDecision?: string; matchOffer?: number; matchYears?: number }).matchDecision === "matched" ? auction.matchingTeamId : auction.topBid.teamId;
-    const winningTeam = teams.find((item) => item.id === winnerTeamId);
-    if (!winningTeam) throw new Error("Winning team could not be found.");
-    if (!canManageAllTeams && winningTeam.ownerEmail !== email) return;
-    const result = auction as Auction & { matchDecision?: string; matchOffer?: number; matchYears?: number };
-    const salary = result.matchDecision === "matched" ? result.matchOffer ?? auction.topBid.amount : auction.topBid.amount;
-    const term = result.matchDecision === "matched" ? result.matchYears ?? years : auction.topBid.years ?? years;
-    if (maxAnnualSalary(winningTeam, league, term) < salary) throw new Error("The winning team no longer has enough cap space over the contract term.");
-    const player: Player = { ...auction.player, salary, yearsRemaining: term, contractEndSeason: league.season + term - 1, status: "active", acquisition: auction.kind === "rookie" ? "rookie" : "auction", rookie: auction.player.rookie, tagEligible: auction.kind !== "rookie" };
     await runTransaction(database, async (transaction) => {
-      const teamRef = doc(database, "leagues", league.id, "teams", winningTeam.id);
-      const poolRef = doc(database, "leagues", league.id, "pool", player.id);
       const draftRef = doc(database, "leagues", league.id, "draft", "current");
-      const [draftSnap, teamSnap] = await Promise.all([transaction.get(draftRef), transaction.get(teamRef)]);
-      if (!draftSnap.exists() || !teamSnap.exists()) throw new Error("Draft data changed. Refresh and retry.");
+      const draftSnap = await transaction.get(draftRef);
+      if (!draftSnap.exists()) throw new Error("Draft data changed. Refresh and retry.");
       const currentDraft = draftSnap.data() as DraftState;
-      const currentAuction = currentDraft.auction as (Auction & { matchDecision?: string }) | null;
+      const currentAuction = currentDraft.auction;
       if (!currentAuction || currentAuction.player.id !== auction.player.id || currentAuction.status !== "matching") {
         if (automatic) return;
         throw new Error("The auction has changed; refresh and try again.");
@@ -1029,24 +1012,39 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
         if (automatic) return;
         throw new Error("The matching window has not expired.");
       }
-      const currentWinner = currentAuction.matchDecision === "matched" ? currentAuction.matchingTeamId : currentAuction.topBid.teamId;
-      if (currentWinner !== winningTeam.id) throw new Error("Auction winner changed; refresh and try again.");
-      const poolSnap = await transaction.get(poolRef);
-      if (!poolSnap.exists()) throw new Error("This player is no longer available to award.");
-      const latest = { id: teamSnap.id, ...teamSnap.data() } as Team;
-      if (!hasRoomForPlayer(latest, league) || maxAnnualSalary(latest, league, term) < salary) throw new Error("Winner’s roster or cap is no longer eligible.");
+      const award = auctionAward(currentAuction, Date.now());
+      const teamRef = doc(database, "leagues", league.id, "teams", award.teamId);
+      const poolRef = doc(database, "leagues", league.id, "pool", currentAuction.player.id);
       const currentPickOrder = currentDraft.pickOrder ?? [];
       const currentIndex = currentDraft.currentPickIndex ?? 0;
       if (currentAuction.kind === "rookie" && (!currentAuction.rookiePickOwnerId || currentPickOrder[currentIndex] !== currentAuction.rookiePickOwnerId)) {
         throw new Error("The rookie pick order changed before the player could be awarded.");
       }
+      const needsNextRound = currentAuction.kind === "rookie" && currentIndex + 1 === currentPickOrder.length && currentDraft.round < 3;
+      if (needsNextRound && !teams.some((team) => team.id === award.teamId)) throw new Error("Team data is still loading. Retrying the award.");
+      const [teamSnap, poolSnap, leagueSnap, ...teamSnaps] = await Promise.all([
+        transaction.get(teamRef),
+        transaction.get(poolRef),
+        transaction.get(doc(database, "leagues", league.id)),
+        ...(needsNextRound ? teams.map((team) => transaction.get(doc(database, "leagues", league.id, "teams", team.id))) : []),
+      ]);
+      if (!teamSnap.exists() || !leagueSnap.exists()) throw new Error("Draft data changed. Refresh and retry.");
+      if (!poolSnap.exists()) throw new Error("This player is no longer available to award.");
+      const latest = { id: teamSnap.id, ...teamSnap.data() } as Team;
+      if (!canManageAllTeams && emailKey(latest.ownerEmail) !== email) return;
+      const currentLeague = { id: leagueSnap.id, ...leagueSnap.data() } as League;
+      if (currentLeague.season !== league.season) throw new Error("The season changed before the player could be awarded.");
+      if (!hasRoomForPlayer(latest, currentLeague) || maxAnnualSalary(latest, currentLeague, award.years) < award.salary) throw new Error("Winner’s roster or cap is no longer eligible.");
+      if (teamSnaps.some((snapshot) => !snapshot.exists())) throw new Error("A team was removed while advancing the draft.");
+      const currentTeams = teamSnaps.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() }) as Team);
+      const player: Player = { ...currentAuction.player, salary: award.salary, yearsRemaining: award.years, contractEndSeason: currentLeague.season + award.years - 1, status: "active", acquisition: currentAuction.kind === "rookie" ? "rookie" : "auction", rookie: currentAuction.player.rookie, tagEligible: currentAuction.kind !== "rookie" };
       transaction.update(teamRef, { players: [...latest.players, player] });
       transaction.delete(poolRef);
       transaction.update(draftRef, {
         auction: null,
-        ...(currentAuction.kind === "rookie" ? { currentPickIndex: currentIndex + 1 } : {}),
+        ...(currentAuction.kind === "rookie" ? advanceRookiePick(currentDraft, currentTeams, currentLeague) : {}),
         awardedPlayers: [...(currentDraft.awardedPlayers ?? []), {
-          teamId: winningTeam.id,
+          teamId: award.teamId,
           player: currentAuction.player,
           ...(currentAuction.kind === "rookie" ? {
             rookiePick: { round: currentDraft.round, index: currentIndex, ownerTeamId: currentPickOrder[currentIndex] },
@@ -1058,22 +1056,31 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   }, automatic ? undefined : "Player awarded and roster updated.");
   useEffect(() => {
     if (!auction || auction.status !== "bidding") return;
-    const timer = window.setTimeout(
-      () => closeBidding(true),
-      Math.max(0, (auction.biddingDeadline ?? 0) - Date.now()),
-    );
-    return () => window.clearTimeout(timer);
-  }, [auction?.status, auction?.biddingDeadline]);
+    let active = true;
+    let timer: number;
+    const attempt = async () => {
+      await closeBidding(true);
+      if (active) timer = window.setTimeout(attempt, 5000);
+    };
+    timer = window.setTimeout(attempt, Math.max(0, (auction.biddingDeadline ?? 0) - Date.now()));
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [auction?.player.id, auction?.status, auction?.biddingDeadline]);
   useEffect(() => {
     if (!auction || auction.status !== "matching") return;
+    const winnerId = auction.matchDecision === "matched" ? auction.matchingTeamId : auction.topBid.teamId;
+    const winner = teams.find((team) => team.id === winnerId);
+    if (!canManageAllTeams && (!winner || emailKey(winner.ownerEmail) !== email)) return;
     const hasPendingRights = !!auction.matchingTeamId && !decision?.matchDecision;
     const deadline = hasPendingRights ? auction.matchDeadline ?? Date.now() : Date.now();
-    const timer = window.setTimeout(
-      () => complete(true),
-      Math.max(0, deadline - Date.now()),
-    );
-    return () => window.clearTimeout(timer);
-  }, [auction?.status, auction?.matchingTeamId, auction?.matchDeadline, decision?.matchDecision]);
+    let active = true;
+    let timer: number;
+    const attempt = async () => {
+      await complete(true);
+      if (active) timer = window.setTimeout(attempt, 5000);
+    };
+    timer = window.setTimeout(attempt, Math.max(0, deadline - Date.now()));
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [auction?.player.id, auction?.status, auction?.matchingTeamId, auction?.matchDeadline, auction?.topBid.teamId, decision?.matchDecision, teams, canManageAllTeams, email]);
   const openDraft = (kind: "rookie" | "freeAgent", isOpen: boolean) => void run(async () => {
     if (!db) return;
     if (kind === "freeAgent" && isOpen && !draft.rookieComplete) throw new Error("Complete the rookie draft before opening free agency.");
@@ -1223,11 +1230,11 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
     if (auction?.status === "bidding" && amount < bidMinimum) setAmount(bidMinimum);
   }, [auction?.status, bidMinimum, amount]);
   const secondsLeft = (deadline?: number) => deadline ? Math.max(0, Math.ceil((deadline - clock) / 1000)) : 0;
-  const leading = !!myTeam && !!auction?.bids.length && auction.topBid.teamId === myTeam.id;
+  const leading = !!myTeam && !!auction && (auction.bids.length > 0 || auction.status === "matching") && auction.topBid.teamId === myTeam.id;
   const holdsMatchRights = !!myTeam && !!auction && (auction.matchTeamId === myTeam.id || auction.rookiePickOwnerId === myTeam.id);
   const boardStatus = holdsMatchRights
     ? { className: "rights", text: "YOU HAVE MATCHING RIGHTS" }
-    : !auction?.bids.length
+    : !auction?.bids.length && auction?.status !== "matching"
       ? { className: "neutral", text: "NO BIDS YET" }
       : leading
         ? { className: "leading", text: "YOU'RE IN THE LEAD" }
@@ -1264,8 +1271,8 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       </div></div>
       <p className="table-note">Each pick shows its owner and nominated player. Older awards without pick tracking may show result unavailable. The board resets for the new season.</p>
     </section>
-    {auction ? <section className="auction-card"><div className="auction-heading"><div><p className="eyebrow">{auction.kind === "rookie" ? "ROOKIE AUCTION" : "FREE AGENT AUCTION"} · {auction.status.toUpperCase()}</p><h3>{auction.player.name}{auction.player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</h3><span>{auction.player.position} · {auction.player.nflTeam || "NFL team not listed"}</span></div><div className="auction-price"><span>{decision?.matchDecision === "matched" ? "MATCHED AT" : auction.bids.length ? "TOP BID" : "OPENING BID"}</span><strong>{money(decision?.matchOffer ?? auction.topBid.amount)}</strong><small>{auction.bids.length ? teamName(auction.topBid.teamId) : "No bids yet"}</small></div></div>
-      <div className={`auction-status-banner ${boardStatus.className}`}><b>{boardStatus.text}</b><span>{auction.bids.length ? `${teamName(auction.topBid.teamId)} leads at ${money(auction.topBid.amount)} / year` : holdsMatchRights ? "You may match another team's offer after bidding closes." : "Be the first to bid."}</span></div>
+    {auction ? <section className="auction-card"><div className="auction-heading"><div><p className="eyebrow">{auction.kind === "rookie" ? "ROOKIE AUCTION" : "FREE AGENT AUCTION"} · {auction.status.toUpperCase()}</p><h3>{auction.player.name}{auction.player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</h3><span>{auction.player.position} · {auction.player.nflTeam || "NFL team not listed"}</span></div><div className="auction-price"><span>{decision?.matchDecision === "matched" ? "MATCHED AT" : auction.bids.length || auction.status === "matching" ? "TOP BID" : "OPENING BID"}</span><strong>{money(decision?.matchOffer ?? auction.topBid.amount)}</strong><small>{auction.bids.length || auction.status === "matching" ? teamName(auction.topBid.teamId) : "No bids yet"}</small></div></div>
+      <div className={`auction-status-banner ${boardStatus.className}`}><b>{boardStatus.text}</b><span>{auction.bids.length || auction.status === "matching" ? `${teamName(auction.topBid.teamId)} leads at ${money(auction.topBid.amount)} / year` : holdsMatchRights ? "You may match another team's offer after bidding closes." : "Be the first to bid."}</span></div>
       {auction.status === "bidding" && <div className="auction-clock"><span>BIDDING CLOSES IN</span><strong>{secondsLeft(auction.biddingDeadline)}s</strong><small>Starts at 20 seconds; each valid bid resets it to 10.</small></div>}
       {auction.status === "matching" && auction.matchingTeamId && <div className="auction-clock match-clock"><span>MATCH WINDOW</span><strong>{decision?.matchDecision ? "Decision recorded" : `${Math.floor(secondsLeft(auction.matchDeadline) / 60)}:${String(secondsLeft(auction.matchDeadline) % 60).padStart(2, "0")}`}</strong><small>{decision?.matchDecision ? "Awarding player…" : `Waiting for ${teamName(auction.matchingTeamId)} · ${new Date(auction.matchDeadline ?? Date.now()).toLocaleTimeString()}`}</small></div>}
       {auction.status === "bidding" ? <div className="bid-controls">{myTeam ? <>
@@ -1291,17 +1298,17 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
         </button>;
       })}</div> : <EmptyState title={poolLoading ? "Loading player pool" : "No eligible players found"} text={poolLoading ? "Loading the first page of players." : pool.length ? (poolHasMore ? "Try another search or load more players." : "Try another search.") : "Ask the commissioner to refresh the Sleeper player pool."} />}
       {poolHasMore && <div className="pool-pagination"><button className="quiet-button" disabled={poolLoadingMore} onClick={() => void loadMorePool()}>{poolLoadingMore ? "Loading more players…" : `Load more players (${pool.length} loaded)`}</button></div>}
-      {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) && <span className="muted">Your active roster is full.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
+      {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || maxAnnualSalary(myTeam, league, 1) < 1 || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) ? <span className="muted">Your active roster is full.</span> : maxAnnualSalary(myTeam, league, 1) < 1 && <span className="muted">You need $1 of cap space to nominate.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
     </section>}
     {commissioner && <section className="panel">
       <div className="panel-heading"><div><p className="eyebrow">COMMISSIONER CONTROLS</p><h3>Draft settings</h3></div><Crown size={19} className="muted-icon" /></div>
       <div className="draft-toggle-row"><div><b>Rookie draft</b><small>Three rounds · one pick per team per round · sequential order{draft.rookieComplete ? " · completed" : ""}</small></div><button className={draft.rookieOpen ? "toggle on" : "toggle"} disabled={(draft.rookieComplete && !draft.rookieOpen) || !!auction} onClick={() => openDraft("rookie", !draft.rookieOpen)}><i /></button></div>
       <div className="draft-toggle-row"><div><b>Free agent draft</b><small>{draft.rookieComplete ? "Available after rookie draft · teams need roster space" : "Complete the three-round rookie draft first"}</small></div><button className={draft.freeAgentOpen ? "toggle on" : "toggle"} disabled={!draft.rookieComplete && !draft.freeAgentOpen} onClick={() => openDraft("freeAgent", !draft.freeAgentOpen)}><i /></button></div>
-      <div className="draft-toggle-row"><div><b>Round</b><small>Advance after all picks in the current round are awarded.</small></div><select value={draft.round} disabled={draft.rookieComplete || draft.rookieOpen || !!auction || draft.round >= 3} onChange={(e) => advanceRookieRound(Number(e.target.value))}>{[1, 2, 3].map((round) => <option key={round} disabled={round !== draft.round + 1 || currentPickIndex < roundPickOrder.length}>{round}</option>)}</select></div>
+      <div className="draft-toggle-row"><div><b>Round</b><small>Advances automatically when all picks are awarded.</small></div><select value={draft.round} disabled={draft.rookieComplete || draft.rookieOpen || !!auction || draft.round >= 3} onChange={(e) => advanceRookieRound(Number(e.target.value))}>{[1, 2, 3].map((round) => <option key={round} disabled={round !== draft.round + 1 || currentPickIndex < roundPickOrder.length}>{round}</option>)}</select></div>
       {draft.round === 3 && !draft.rookieComplete && !draft.rookieOpen && currentPickIndex >= roundPickOrder.length && <button className="primary" onClick={completeRookieDraft}>Mark rookie draft complete <Check size={15} /></button>}
       <button className="danger-outline" disabled={draft.rookieComplete && !draft.awardedPlayers} onClick={resetDraft}>Reset draft for testing</button>
       {draft.rookieComplete && !draft.awardedPlayers && <p className="table-note">This completed draft predates award tracking and cannot be safely undone.</p>}
-      <p className="table-note">Each player starts with 20 seconds; every valid bid resets the clock to 10 seconds. Matching rights get {league.matchMinutes ?? 5} minutes. Draft timers keep running while the app is open, even when you navigate away from this room.</p>
+      <p className="table-note">Each player starts with 20 seconds; every valid bid resets the clock to 10 seconds. With no bids, the nominator wins at $1 for one year, subject to matching rights. Matching rights get {league.matchMinutes ?? 5} minutes. The winner or commissioner must have the app open to complete the award.</p>
     </section>}
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">DRAFT ORDER</p><h3>Round {draft.round} · nomination turns</h3></div><span className="count-pill">{Math.max(0, roundPickOrder.length - currentPickIndex)} picks left</span></div><div className="pick-order-list">{roundPickOrder.map((teamId, index) => {
       const team = teams.find((item) => item.id === teamId);
