@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, FormEvent, SetStateAction } from "react";
 import {
-  addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, onSnapshot, runTransaction,
-  setDoc, updateDoc, writeBatch,
+  addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, onSnapshot, orderBy,
+  query as firestoreQuery, runTransaction, setDoc, startAfter, updateDoc, where, writeBatch,
 } from "firebase/firestore";
+import type { DocumentData, QueryDocumentSnapshot, Unsubscribe } from "firebase/firestore";
 import {
   createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndPassword,
   signOut,
@@ -74,6 +75,7 @@ const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null, pickOrder: [], currentPickIndex: 0, awardedPlayers: [] };
 const sleeperPlayerCacheTtl = 6 * 60 * 60 * 1000;
+const poolPageSize = 100;
 let sleeperPlayerCache: { expiresAt: number; players: Record<string, SleeperPlayerData> } | null = null;
 const leagueCode = (value: string) => value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20);
 const emailKey = (email: string) => email.trim().toLowerCase();
@@ -187,7 +189,10 @@ export function App() {
   const [league, setLeague] = useState<League | null>(null);
   const [member, setMember] = useState<Member | null>(null);
   const [teams, setTeams] = useState<Team[]>([]);
-  const [pool, setPool] = useState<PoolPlayer[]>([]);
+  const [poolPages, setPoolPages] = useState<PoolPlayer[][]>([]);
+  const [poolHasMore, setPoolHasMore] = useState(false);
+  const [poolLoading, setPoolLoading] = useState(false);
+  const [poolLoadingMore, setPoolLoadingMore] = useState(false);
   const [draft, setDraft] = useState<DraftState>(emptyDraft);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [watchlist, setWatchlist] = useState<Record<string, string>>({});
@@ -196,12 +201,24 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const poolPageCursors = useRef<Array<QueryDocumentSnapshot<DocumentData> | null>>([]);
+  const poolPageUnsubscribes = useRef<Unsubscribe[]>([]);
+  const poolFirstPageLoaded = useRef(false);
+  const poolLoadingMoreRef = useRef(false);
 
   const email = emailKey(user?.email ?? "");
   const isCommissioner = member?.role === "commissioner";
   const commissioner = isCommissioner && commissionerMode;
   const myTeam = teams.find((team) => emailKey(team.ownerEmail) === email) ?? null;
   const code = league?.id ?? leagueId;
+  const poolVisible = tab === "market" || tab === "draft";
+  const pool = useMemo(() => {
+    const players = new Map<string, PoolPlayer>();
+    for (let pageIndex = poolPages.length - 1; pageIndex >= 0; pageIndex--) {
+      for (const player of poolPages[pageIndex]) players.set(player.id, player);
+    }
+    return [...players.values()].sort((a, b) => a.adp - b.adp);
+  }, [poolPages]);
 
   useEffect(() => {
     if (!db || !user || !leagueId) {
@@ -245,13 +262,94 @@ export function App() {
     const stops = [
       onSnapshot(doc(database, root), (snapshot) => snapshot.exists() && setLeague({ id: snapshot.id, ...snapshot.data() } as League), (cause) => setError(errorText(cause))),
       onSnapshot(collection(database, root, "teams"), (snapshot) => setTeams(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as Team))), (cause) => setError(errorText(cause))),
-      onSnapshot(collection(database, root, "pool"), (snapshot) => setPool(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as PoolPlayer)).sort((a, b) => a.adp - b.adp)), (cause) => setError(errorText(cause))),
       onSnapshot(doc(database, root, "draft", "current"), (snapshot) => setDraft(snapshot.exists() ? snapshot.data() as DraftState : emptyDraft), (cause) => setError(errorText(cause))),
       onSnapshot(collection(database, root, "trades"), (snapshot) => setTrades(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as Trade))), (cause) => setError(errorText(cause))),
       onSnapshot(doc(database, root, "watchlists", email), (snapshot) => setWatchlist(snapshot.exists() ? snapshot.data().players ?? {} : {}), (cause) => setError(errorText(cause))),
     ];
     return () => stops.forEach((stop) => stop());
   }, [league?.id, member, email]);
+
+  useEffect(() => {
+    const database = db;
+    if (!database || !league || !member || !poolVisible) {
+      setPoolPages([]);
+      setPoolHasMore(false);
+      setPoolLoading(false);
+      setPoolLoadingMore(false);
+      poolLoadingMoreRef.current = false;
+      return;
+    }
+
+    const poolRef = collection(database, "leagues", league.id, "pool");
+    poolPageCursors.current = [];
+    poolPageUnsubscribes.current = [];
+    poolFirstPageLoaded.current = false;
+    poolLoadingMoreRef.current = false;
+    setPoolPages([]);
+    setPoolHasMore(false);
+    setPoolLoading(true);
+    setPoolLoadingMore(false);
+
+    const firstPage = firestoreQuery(poolRef, orderBy("adp"), limit(poolPageSize));
+    poolPageUnsubscribes.current[0] = onSnapshot(firstPage, (snapshot) => {
+      const players = snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as PoolPlayer));
+      setPoolPages((current) => [players, ...current.slice(1)]);
+      setPoolLoading(false);
+      if (!poolFirstPageLoaded.current) {
+        poolPageCursors.current[0] = snapshot.docs.at(-1) ?? null;
+        poolFirstPageLoaded.current = true;
+        setPoolHasMore(snapshot.size === poolPageSize);
+      }
+    }, (cause) => {
+      setPoolLoading(false);
+      setError(errorText(cause));
+    });
+
+    return () => {
+      poolPageUnsubscribes.current.forEach((stop) => stop());
+      poolPageUnsubscribes.current = [];
+      poolPageCursors.current = [];
+      poolFirstPageLoaded.current = false;
+      poolLoadingMoreRef.current = false;
+    };
+  }, [league?.id, member, poolVisible]);
+
+  const loadMorePool = async () => {
+    const database = db;
+    if (!database || !league || poolLoadingMoreRef.current) return;
+    const pageIndex = poolPageCursors.current.length;
+    const cursor = poolPageCursors.current[pageIndex - 1];
+    if (!cursor) return;
+
+    poolLoadingMoreRef.current = true;
+    setPoolLoadingMore(true);
+    const nextPage = firestoreQuery(
+      collection(database, "leagues", league.id, "pool"),
+      orderBy("adp"),
+      startAfter(cursor),
+      limit(poolPageSize),
+    );
+    let pageInitialized = false;
+    poolPageUnsubscribes.current[pageIndex] = onSnapshot(nextPage, (snapshot) => {
+      const players = snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as PoolPlayer));
+      setPoolPages((current) => {
+        const pages = [...current];
+        pages[pageIndex] = players;
+        return pages;
+      });
+      if (!pageInitialized) {
+        pageInitialized = true;
+        if (snapshot.size) poolPageCursors.current[pageIndex] = snapshot.docs.at(-1) ?? null;
+        setPoolHasMore(snapshot.size === poolPageSize);
+        setPoolLoadingMore(false);
+        poolLoadingMoreRef.current = false;
+      }
+    }, (cause) => {
+      setPoolLoadingMore(false);
+      poolLoadingMoreRef.current = false;
+      setError(errorText(cause));
+    });
+  };
 
   const run = async (action: () => Promise<void>, success?: string) => {
     setError("");
@@ -339,8 +437,8 @@ export function App() {
         {(error || notice) && <div className={error ? "banner error-banner" : "banner success-banner"}>{error || notice}<button onClick={() => { setError(""); setNotice(""); }}><X size={15} /></button></div>}
         {tab === "overview" && <Overview league={league} teams={teams} myTeam={myTeam} draft={draft} setTab={setTab} />}
         {tab === "team" && <TeamView league={league} teams={teams} team={myTeam} ownerTeam={myTeam} commissioner={commissioner} run={run} />}
-        <DraftRoom league={league} teams={teams} pool={pool} draft={draft} myTeam={myTeam} email={email} commissioner={commissioner} canManageAllTeams={isCommissioner} visible={tab === "draft"} run={run} />
-        {tab === "market" && <Market league={league} pool={pool} team={myTeam} email={email} watchlist={watchlist} run={run} />}
+        <DraftRoom league={league} teams={teams} pool={pool} draft={draft} myTeam={myTeam} email={email} commissioner={commissioner} canManageAllTeams={isCommissioner} visible={tab === "draft"} poolHasMore={poolHasMore} poolLoading={poolLoading} poolLoadingMore={poolLoadingMore} loadMorePool={loadMorePool} run={run} />
+        {tab === "market" && <Market league={league} pool={pool} team={myTeam} email={email} watchlist={watchlist} poolHasMore={poolHasMore} poolLoading={poolLoading} poolLoadingMore={poolLoadingMore} loadMorePool={loadMorePool} setError={setError} run={run} />}
         {tab === "trades" && <TradesView league={league} teams={teams} trades={trades} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
         {isCommissioner && <Commissioner league={league} teams={teams} user={user} isCommissioner={isCommissioner} visible={commissioner && tab === "commissioner"} run={run} setNotice={setNotice} setError={setError} />}
         <footer className="footnote"><span>Dynasty League Manager</span><span>Changes sync live across your league</span></footer>
@@ -608,16 +706,56 @@ function AddPlayerForm({ team, league, run }: { team: Team; league: League; run:
   return <section className="panel"><div className="panel-heading"><div><p className="eyebrow">COMMISSIONER TOOLS</p><h3>Add player to this roster</h3></div></div><form className="inline-form" onSubmit={submit}><input name="name" placeholder="Player name" required /><select name="position">{positions.map((position) => <option key={position}>{position}</option>)}</select><input name="nflTeam" placeholder="NFL team" /><input name="salary" type="number" min="0" placeholder="Salary" required /><select name="years">{[1, 2, 3, 4, 5].map((year) => <option key={year} value={year}>{year} yr</option>)}</select><label className="check-label"><input name="rookie" type="checkbox" /> Rookie</label><button className="primary"><Plus size={15} /> Add player</button></form></section>;
 }
 
-function Market({ league, pool, team, email, watchlist, run }: { league: League; pool: PoolPlayer[]; team: Team | null; email: string; watchlist: Record<string, string>; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
+function Market({ league, pool, team, email, watchlist, poolHasMore, poolLoading, poolLoadingMore, loadMorePool, setError, run }: { league: League; pool: PoolPlayer[]; team: Team | null; email: string; watchlist: Record<string, string>; poolHasMore: boolean; poolLoading: boolean; poolLoadingMore: boolean; loadMorePool: () => Promise<void>; setError: Dispatch<SetStateAction<string>>; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
   const [query, setQuery] = useState("");
   const [position, setPosition] = useState("All");
   const [filter, setFilter] = useState<"all" | "rookie" | "watchlist">("all");
   const [poolSort, setPoolSort] = useState<PoolSort>("adp");
   const [waiverBid, setWaiverBid] = useState(1);
+  const [teamTagPlayers, setTeamTagPlayers] = useState<PoolPlayer[]>([]);
+  useEffect(() => {
+    if (!db || !team) {
+      setTeamTagPlayers([]);
+      return;
+    }
+    let eligiblePlayers: PoolPlayer[] = [];
+    let matchingPlayers: PoolPlayer[] = [];
+    const updatePlayers = () => {
+      const players = new Map<string, PoolPlayer>();
+      [...eligiblePlayers, ...matchingPlayers].forEach((player) => players.set(player.id, player));
+      setTeamTagPlayers([...players.values()]);
+    };
+    const poolRef = collection(db, "leagues", league.id, "pool");
+    const stopEligible = onSnapshot(
+      firestoreQuery(poolRef, where("tagEligibleTeamId", "==", team.id)),
+      (snapshot) => {
+        eligiblePlayers = snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as PoolPlayer));
+        updatePlayers();
+      },
+      (cause) => setError(errorText(cause)),
+    );
+    const stopMatching = onSnapshot(
+      firestoreQuery(poolRef, where("matchTeamId", "==", team.id)),
+      (snapshot) => {
+        matchingPlayers = snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as PoolPlayer));
+        updatePlayers();
+      },
+      (cause) => setError(errorText(cause)),
+    );
+    return () => {
+      stopEligible();
+      stopMatching();
+    };
+  }, [league.id, team?.id, setError]);
   const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
     league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
   const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
-  const availablePlayers = useMemo(() => pool.filter((player) => marketPositions.includes(player.position)), [pool]);
+  const marketPool = useMemo(() => {
+    const players = new Map(pool.map((player) => [player.id, player]));
+    teamTagPlayers.forEach((player) => players.set(player.id, player));
+    return [...players.values()];
+  }, [pool, teamTagPlayers]);
+  const availablePlayers = useMemo(() => marketPool.filter((player) => marketPositions.includes(player.position)), [marketPool]);
   const filtered = useMemo(() => {
     const players = availablePlayers.filter((player) =>
       (position === "All" || player.position === position) &&
@@ -727,7 +865,7 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
       player.tagEligibleTeamId === team?.id || player.matchTeamId === team?.id,
     ),
   ];
-  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select><select aria-label="Sort player pool" value={poolSort} onChange={(e) => setPoolSort(e.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option></select></div>
+  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} loaded</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select><select aria-label="Sort player pool" value={poolSort} onChange={(e) => setPoolSort(e.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option></select></div>
     <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>ADP*</th><th>{league.season} PPR points</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>
       {visiblePlayers.map((player) => {
         const taggedByMyTeam = player.matchTeamId === team?.id;
@@ -736,10 +874,10 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
           (!taggedByMyTeam && (franchiseTagIds.size >= 3 || !!player.matchTeamId));
         return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{taggedByMyTeam && <span className="tag-pill">TAGGED</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}</td><td>{hasCurrentSeasonProjections ? formatPoints(player.projectedSeasonPointsPpr) : "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} />{canTagExpiredPlayer && <button className="quiet-button" disabled={tagDisabled} title={taggedByMyTeam ? "Remove franchise tag" : league.seasonStarted ? "Tags are locked once the season starts" : franchiseTagIds.size >= 3 ? "Maximum of 3 franchise tags per season reached" : "Assign matching rights"} onClick={() => toggleFranchiseTag(player)}>{taggedByMyTeam ? "Remove tag" : "Franchise tag"}</button>}<button className="quiet-button" disabled={!team || !!player.matchTeamId} title={player.matchTeamId ? "Tagged players must be acquired through the free-agent auction" : "Claim player"} onClick={() => claim(player)}>Claim</button></div></td></tr>;
       })}
-      {!filtered.length && <tr><td colSpan={7}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Tag expired players here before the season starts; the former team receives matching rights. Waiver claims use your bid as the one-year salary/FAAB amount.</p></section></div>;
+      {!filtered.length && <tr><td colSpan={7}><EmptyState title={poolLoading ? "Loading player pool" : "No players found"} text={poolLoading ? "Loading the first page of players." : availablePlayers.length ? (poolHasMore ? "Try another search or load more players." : "Try a different search or filter.") : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div>{poolHasMore && <div className="pool-pagination"><button className="quiet-button" disabled={poolLoadingMore} onClick={() => void loadMorePool()}>{poolLoadingMore ? "Loading more players…" : `Load more players (${pool.length} loaded)`}</button></div>}<p className="table-note">Search and sorting apply to loaded players; load more to include additional players. *ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Tag expired players here before the season starts; the former team receives matching rights. Waiver claims use your bid as the one-year salary/FAAB amount.</p></section></div>;
 }
 
-function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, canManageAllTeams, visible, run }: { league: League; teams: Team[]; pool: PoolPlayer[]; draft: DraftState; myTeam: Team | null; email: string; commissioner: boolean; canManageAllTeams: boolean; visible: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
+function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, canManageAllTeams, visible, poolHasMore, poolLoading, poolLoadingMore, loadMorePool, run }: { league: League; teams: Team[]; pool: PoolPlayer[]; draft: DraftState; myTeam: Team | null; email: string; commissioner: boolean; canManageAllTeams: boolean; visible: boolean; poolHasMore: boolean; poolLoading: boolean; poolLoadingMore: boolean; loadMorePool: () => Promise<void>; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
   const [playerId, setPlayerId] = useState("");
   const [amount, setAmount] = useState(1);
   const [years, setYears] = useState(1);
@@ -1145,14 +1283,15 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       </> : <span className="muted">{auction.matchingTeamId ? `Awaiting ${teamName(auction.matchingTeamId)} to decide.` : "No match rights apply; player is being awarded."}</span>}</div>}
       {auction.bids.length > 0 && <div className="bid-history"><span>Recent bids</span>{auction.bids.slice(-4).reverse().map((entry, index) => <span key={`${entry.at}-${index}`}>{teamName(entry.teamId)} <b>{money(entry.amount)}</b></span>)}</div>}
     </section> : <section className="panel nomination-panel">
-      <div className="panel-heading"><div><p className="eyebrow">NOMINATE A PLAYER</p><h3>{draft.rookieOpen ? "Rookie pick board" : "Available player board"}</h3></div><span className="count-pill">{nominationPlayers.length} available</span></div>
+      <div className="panel-heading"><div><p className="eyebrow">NOMINATE A PLAYER</p><h3>{draft.rookieOpen ? "Rookie pick board" : "Available player board"}</h3></div><span className="count-pill">{pool.length} loaded</span></div>
       <div className="nomination-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search name, position, or NFL team" value={playerSearch} onChange={(event) => setPlayerSearch(event.target.value)} /></div><select value={poolSort} onChange={(event) => setPoolSort(event.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option></select></div>
-      <p className="table-note">{projectionSeasonLabel}. Points are season totals; *search rank is used when Sleeper has no ADP for this season.</p>
+      <p className="table-note">{projectionSeasonLabel}. Points are season totals; *search rank is used when Sleeper has no ADP for this season. Search and sorting apply to loaded players.</p>
       {nominationPlayers.length ? <div className="nomination-board">{nominationPlayers.map((player) => {
         return <button type="button" className={`nomination-player-row ${playerId === player.id ? "selected" : ""}`} key={player.id} onClick={() => setPlayerId(player.id)}>
           <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}<small>ADP*</small></span><span className="nomination-player-points">{hasCurrentSeasonProjections && typeof player.projectedSeasonPointsPpr === "number" ? player.projectedSeasonPointsPpr.toFixed(1) : "—"}<small>PPR pts</small></span>
         </button>;
-      })}</div> : <EmptyState title="No eligible players found" text={pool.length ? "Try another search." : "Ask the commissioner to refresh the Sleeper player pool."} />}
+      })}</div> : <EmptyState title={poolLoading ? "Loading player pool" : "No eligible players found"} text={poolLoading ? "Loading the first page of players." : pool.length ? (poolHasMore ? "Try another search or load more players." : "Try another search.") : "Ask the commissioner to refresh the Sleeper player pool."} />}
+      {poolHasMore && <div className="pool-pagination"><button className="quiet-button" disabled={poolLoadingMore} onClick={() => void loadMorePool()}>{poolLoadingMore ? "Loading more players…" : `Load more players (${pool.length} loaded)`}</button></div>}
       {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) && <span className="muted">Your active roster is full.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
     </section>}
     {commissioner && <section className="panel">
