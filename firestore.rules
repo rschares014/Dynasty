@@ -69,13 +69,19 @@ service cloud.firestore {
         allow update: if commissioner(leagueId) ||
           (ownsTeam(leagueId, teamId) &&
            request.resource.data.ownerEmail == resource.data.ownerEmail &&
-           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'deadContracts']));
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'deadContracts', 'franchiseTagsBySeason']));
         allow delete: if commissioner(leagueId);
       }
 
       match /pool/{playerId} {
         allow read: if member(leagueId);
-        allow create, update: if commissioner(leagueId);
+        allow create: if commissioner(leagueId);
+        allow update: if commissioner(leagueId) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['matchTeamId', 'tagEligibleTeamId']) &&
+           resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', '')) != '' &&
+           ownsTeam(leagueId, resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))) &&
+           request.resource.data.get('tagEligibleTeamId', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))) == resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', '')) &&
+           request.resource.data.get('matchTeamId', '') in ['', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))]);
         allow delete: if member(leagueId);
       }
 

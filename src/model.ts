@@ -97,9 +97,8 @@ export interface PoolPlayer {
   searchRank?: number;
   rookie: boolean;
   matchTeamId?: string;
+  tagEligibleTeamId?: string;
   projectedSeasonPointsPpr?: number;
-  projectedSeasonPointsHalfPpr?: number;
-  projectedSeasonPointsStandard?: number;
 }
 
 export interface Bid {

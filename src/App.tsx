@@ -34,12 +34,7 @@ type SleeperPlayerData = {
   years_exp?: number;
   status?: string;
 };
-type SleeperProjectionData = {
-  pts_ppr?: number;
-  pts_half_ppr?: number;
-  pts_std?: number;
-  adp_ppr?: number;
-};
+type SleeperProjectionData = { pts_ppr?: number; adp_ppr?: number };
 type SleeperLeagueUser = { user_id: string; username?: string; display_name?: string };
 type SleeperLeagueRoster = {
   roster_id: number;
@@ -73,8 +68,7 @@ type SleeperTransaction = {
   adds?: Record<string, number | null> | null;
   settings?: { waiver_bid?: number | null };
 };
-type ProjectionScoring = "ppr" | "halfPpr" | "standard";
-type PoolSort = "adp" | ProjectionScoring;
+type PoolSort = "adp" | "ppr";
 const sleeperPoolDataVersion = 2;
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
 const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
@@ -97,20 +91,14 @@ const findSleeperUser = (users: SleeperLeagueUser[], team: Team) => {
 };
 const sleeperPlayerName = (player: SleeperPlayerData) =>
   player.full_name?.trim() || [player.first_name, player.last_name].filter(Boolean).join(" ").trim();
-const projectionPoints = (player: PoolPlayer, scoring: ProjectionScoring) =>
-  scoring === "ppr" ? player.projectedSeasonPointsPpr
-    : scoring === "halfPpr" ? player.projectedSeasonPointsHalfPpr
-      : player.projectedSeasonPointsStandard;
-const sortByProjection = (players: PoolPlayer[], scoring: ProjectionScoring) =>
+const sortByProjection = (players: PoolPlayer[]) =>
   players.sort((a, b) => {
-    const aPoints = projectionPoints(a, scoring);
-    const bPoints = projectionPoints(b, scoring);
+    const aPoints = a.projectedSeasonPointsPpr;
+    const bPoints = b.projectedSeasonPointsPpr;
     if (typeof aPoints !== "number") return typeof bPoints !== "number" ? a.name.localeCompare(b.name) : 1;
     if (typeof bPoints !== "number") return -1;
     return bPoints - aPoints || a.name.localeCompare(b.name);
   });
-const projectionScoringLabel = (scoring: ProjectionScoring) =>
-  scoring === "halfPpr" ? "Half-PPR" : scoring === "standard" ? "Standard" : "PPR";
 const playerAdp = (player: PoolPlayer) =>
   player.adp < 999 ? player.adp : player.searchRank ?? player.adp;
 const displayAdp = (rank: number) => rank <= 5000 ? rank : "—";
@@ -136,8 +124,6 @@ const formatPoints = (value: number | undefined) =>
 const capChangeText = (change: number) => `${change > 0 ? "+" : change < 0 ? "-" : ""}${money(Math.abs(change))}`;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
 const idOf = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48);
-const canBeFranchiseTagged = (player: Player) =>
-  player.acquisition !== "waiver" && player.tagEligible !== false && player.yearsRemaining === 1;
 const marketPositions: Player["position"][] = ["QB", "RB", "WR", "TE", "DEF", "K"];
 const fallbackRookieDraftOrder = (teams: Team[]) => [
   ...teams.filter((team) => !team.isPlayoffTeam).sort((a, b) => a.maxPF - b.maxPF),
@@ -503,21 +489,17 @@ function TeamView({ league, teams, team: initialTeam, ownerTeam, commissioner, a
         const isTaggedThisSeason = currentPlayer.tagged &&
           (currentPlayer.taggedSeason ?? currentLeague.season) === currentLeague.season;
         const seasonKey = String(currentLeague.season);
-        const currentlyTaggedIds = currentTeam.players
-          .filter((item) => item.tagged && (item.taggedSeason ?? currentLeague.season) === currentLeague.season)
-          .map((item) => item.id);
+        const currentlyTaggedIds = [...new Set([
+          ...(currentTeam.franchiseTagsBySeason?.[seasonKey] ?? []),
+          ...currentTeam.players
+            .filter((item) => item.tagged && (item.taggedSeason ?? currentLeague.season) === currentLeague.season)
+            .map((item) => item.id),
+        ])];
         const nextTaggedIds = isTaggedThisSeason
           ? currentlyTaggedIds.filter((id) => id !== currentPlayer.id)
           : [...new Set([...currentlyTaggedIds, currentPlayer.id])];
         if (!isTaggedThisSeason) {
-          if (!canBeFranchiseTagged(currentPlayer)) {
-            throw new Error(currentPlayer.acquisition === "waiver"
-              ? "Players acquired through waivers cannot be franchise tagged."
-              : "Only eligible one-year contracts can be tagged.");
-          }
-          if (currentlyTaggedIds.length >= 3) {
-            throw new Error("A team can tag no more than three players per season.");
-          }
+          throw new Error("Franchise tags can only be assigned to eligible players after their contracts expire.");
         }
 
         transaction.update(teamRef, {
@@ -543,9 +525,12 @@ function TeamView({ league, teams, team: initialTeam, ownerTeam, commissioner, a
       a.name.localeCompare(b.name),
     );
   const counts = { active: players.filter((p) => p.status === "active").length, IR: players.filter((p) => p.status === "IR").length, Taxi: players.filter((p) => p.status === "Taxi").length };
-  const tagIdsForSeason = new Set(players
-    .filter((player) => player.tagged && (player.taggedSeason ?? league.season) === league.season)
-    .map((player) => player.id));
+  const tagIdsForSeason = new Set([
+    ...(team.franchiseTagsBySeason?.[String(league.season)] ?? []),
+    ...players
+      .filter((player) => player.tagged && (player.taggedSeason ?? league.season) === league.season)
+      .map((player) => player.id),
+  ]);
   const taggedCount = tagIdsForSeason.size;
   const capOutlook = Array.from({ length: 5 }, (_, offset) => {
     const season = league.season + offset;
@@ -564,17 +549,10 @@ function TeamView({ league, teams, team: initialTeam, ownerTeam, commissioner, a
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">CONTRACTS & ROSTER</p><h3>Players under contract</h3></div><span className="count-pill">{players.length} players</span></div><div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Slot</th><th>Acquired</th><th>Salary</th><th>Years left</th><th>Contract through</th><th>Actions</th></tr></thead><tbody>
       {players.map((player) => {
         const isTaggedThisSeason = player.tagged && (player.taggedSeason ?? league.season) === league.season;
-        const tagLimitReached = taggedCount >= 3 && !tagIdsForSeason.has(player.id);
-        const tagDisabled = (!isTaggedThisSeason && !canBeFranchiseTagged(player)) || league.seasonStarted || tagLimitReached;
+        const tagDisabled = !isTaggedThisSeason || league.seasonStarted;
         const tagTitle = isTaggedThisSeason
           ? "Remove franchise tag"
-          : player.acquisition === "waiver"
-            ? "Players acquired through waivers cannot be franchise tagged"
-            : tagLimitReached
-              ? "Maximum of 3 franchise tags per team per season reached"
-              : !canBeFranchiseTagged(player) || league.seasonStarted
-                ? "Tag rights are available for eligible one-year contracts before the season starts"
-                : "Franchise tag";
+          : "Franchise tags are available after a player's contract expires";
         return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{isTaggedThisSeason && <span className="tag-pill">TAGGED</span>}{player.waiverTagged && <span className="waiver-tag-pill">WAIVER TAG</span>}{player.onTradeBlock && <span className="trade-block-pill">TRADE BLOCK</span>}</div></td><td>{player.nflTeam || "—"}</td><td><select value={player.status} disabled={!canEditTeam} onChange={(e) => updateStatus(player, e.target.value as PlayerStatus)}><option value="active">Active</option><option value="IR">IR</option><option value="Taxi" disabled={!player.rookie}>Taxi</option></select></td><td><span className={`acquisition ${player.acquisition}`}>{player.acquisition}</span></td><td>{editing === player.id ? <input className="inline-input" type="number" min="0" max={league.salaryCap} defaultValue={player.salary} id={`salary-${player.id}`} /> : money(player.salary)}</td><td>{editing === player.id ? <select className="inline-select" id={`years-${player.id}`} defaultValue={player.yearsRemaining}>{[1, 2, 3, 4, 5].map((year) => <option value={year} key={year}>{year}</option>)}</select> : player.yearsRemaining}</td><td>’{String(player.contractEndSeason).slice(-2)}</td><td><div className="row-actions">{editing === player.id ? <><button title="Save contract" onClick={() => saveContract(player, Number((document.getElementById(`salary-${player.id}`) as HTMLInputElement | null)?.value), Number((document.getElementById(`years-${player.id}`) as HTMLSelectElement | null)?.value))}><Check size={15} /></button><button title="Cancel" onClick={() => setEditing(null)}><X size={15} /></button></> : <><button title="Edit contract" disabled={!canEditTeam || (league.seasonStarted && !commissioner)} onClick={() => setEditing(player.id)}><Settings size={14} /></button><button aria-label={isTaggedThisSeason ? "Remove franchise tag" : "Franchise tag"} disabled={!canEditTeam || tagDisabled} title={tagTitle} onClick={() => tag(player)}><Crown size={14} /></button><button className={player.onTradeBlock ? "trade-block-active" : ""} aria-label={player.onTradeBlock ? "Remove from trade block" : "Add to trade block"} aria-pressed={!!player.onTradeBlock} title={player.onTradeBlock ? "Remove from trade block" : "Add to trade block"} disabled={!canEditTeam} onClick={() => setTradeBlock(player)}><ArrowLeftRight size={14} /></button><button title="Cut player" disabled={!canEditTeam} onClick={() => cut(player)}><Trash2 size={14} /></button></>}</div></td></tr>;
       })}
       {!players.length && <tr><td colSpan={8}><EmptyState title="No players on this roster" text="Players acquired through drafts or waivers appear here." /></td></tr>}
@@ -629,7 +607,6 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
   const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
     league.sleeperProjectionDataVersion === sleeperPoolDataVersion;
   const hasCurrentSeasonProjections = hasCurrentSeasonData && league.sleeperProjectionPointsAvailable === true;
-  const pointsSort = poolSort === "adp" ? "ppr" : poolSort;
   const availablePlayers = useMemo(() => pool.filter((player) => marketPositions.includes(player.position)), [pool]);
   const filtered = useMemo(() => {
     const players = availablePlayers.filter((player) =>
@@ -638,8 +615,8 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
       (filter !== "watchlist" || player.id in watchlist) &&
       `${player.name} ${player.nflTeam}`.toLowerCase().includes(query.toLowerCase()),
     );
-    if (poolSort !== "adp") return hasCurrentSeasonProjections
-      ? sortByProjection(players, poolSort)
+    if (poolSort === "ppr") return hasCurrentSeasonProjections
+      ? sortByProjection(players)
       : players.sort((a, b) => a.name.localeCompare(b.name));
     return players.sort((a, b) =>
       (hasCurrentSeasonData ? playerAdp(a) : a.searchRank ?? a.adp) -
@@ -658,6 +635,54 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
     if (!db) return;
     await setDoc(doc(db, "leagues", league.id, "watchlists", email), { players: { ...watchlist, [player.id]: note } });
   }, "Maximum offer note saved.");
+  const toggleFranchiseTag = (player: PoolPlayer) => void run(async () => {
+    if (!db || !team) throw new Error("Your team must be connected to assign franchise-tag rights.");
+    const database = db;
+    await runTransaction(database, async (transaction) => {
+      const teamRef = doc(database, "leagues", league.id, "teams", team.id);
+      const leagueRef = doc(database, "leagues", league.id);
+      const playerRef = doc(database, "leagues", league.id, "pool", player.id);
+      const [teamSnapshot, leagueSnapshot, playerSnapshot] = await Promise.all([
+        transaction.get(teamRef),
+        transaction.get(leagueRef),
+        transaction.get(playerRef),
+      ]);
+      if (!teamSnapshot.exists() || !leagueSnapshot.exists() || !playerSnapshot.exists()) {
+        throw new Error("Team, league, or player data could not be found.");
+      }
+      const currentTeam = { id: teamSnapshot.id, ...teamSnapshot.data() } as Team;
+      const currentLeague = leagueSnapshot.data() as League;
+      const currentPlayer = playerSnapshot.data() as PoolPlayer;
+      if (currentLeague.seasonStarted) throw new Error("Franchise tags are locked once the season starts.");
+      const eligibleTeamId = currentPlayer.tagEligibleTeamId ?? currentPlayer.matchTeamId;
+      if (eligibleTeamId !== currentTeam.id) {
+        throw new Error("Only the former team can assign matching rights to this expired player.");
+      }
+
+      const seasonKey = String(currentLeague.season);
+      const currentlyTaggedIds = [...new Set(currentTeam.franchiseTagsBySeason?.[seasonKey] ?? [])];
+      const isTagged = currentPlayer.matchTeamId === currentTeam.id;
+      if (!isTagged && currentPlayer.matchTeamId) {
+        throw new Error("Another team already holds matching rights to this player.");
+      }
+      if (!isTagged && currentlyTaggedIds.length >= 3) {
+        throw new Error("A team can assign no more than three franchise tags per season.");
+      }
+      const nextTaggedIds = isTagged
+        ? currentlyTaggedIds.filter((id) => id !== currentPlayer.id)
+        : [...new Set([...currentlyTaggedIds, currentPlayer.id])];
+      transaction.update(teamRef, {
+        franchiseTagsBySeason: {
+          ...currentTeam.franchiseTagsBySeason,
+          [seasonKey]: nextTaggedIds,
+        },
+      });
+      transaction.update(playerRef, {
+        matchTeamId: isTagged ? "" : currentTeam.id,
+        ...(currentPlayer.tagEligibleTeamId ? {} : { tagEligibleTeamId: currentTeam.id }),
+      });
+    });
+  }, player.matchTeamId === team?.id ? "Franchise tag removed." : "Franchise tag applied.");
   const claim = (player: PoolPlayer) => void run(async () => {
     if (!db || !team) throw new Error("Your team must be connected to claim players.");
     const database = db;
@@ -673,13 +698,35 @@ function Market({ league, pool, team, email, watchlist, run }: { league: League;
       if (!current.exists() || !poolCurrent.exists()) throw new Error("Player or team no longer exists.");
       const currentTeam = { id: current.id, ...current.data() } as Team;
       if (!hasRoomForPlayer(currentTeam, league) || capUsed(currentTeam, league.season) + waiverBid > league.salaryCap) throw new Error("Your roster or cap changed; claim is no longer available.");
+      if ((poolCurrent.data() as PoolPlayer).matchTeamId) {
+        throw new Error("This player has franchise-tag matching rights and must be acquired through the free-agent auction.");
+      }
       transaction.update(teamRef, { players: [...currentTeam.players, claimed] });
       transaction.delete(playerRef);
     });
   }, `${player.name} claimed on a one-year waiver contract.`);
-  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select><select aria-label="Sort player pool" value={poolSort} onChange={(e) => setPoolSort(e.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option><option value="halfPpr">Sort: Half-PPR season points</option><option value="standard">Sort: Standard season points</option></select></div>
-    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>ADP*</th><th>{league.season} {projectionScoringLabel(pointsSort)} points</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>{filtered.slice(0, 200).map((player) => <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}</td><td>{hasCurrentSeasonProjections ? formatPoints(projectionPoints(player, pointsSort)) : "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} /><button className="quiet-button" disabled={!team} onClick={() => claim(player)}>Claim</button></div></td></tr>)}
-    {!filtered.length && <tr><td colSpan={7}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Refresh the player pool after new-season projections become available. Waiver claims use your bid as the one-year salary and do not include franchise-tag rights.</p></section></div>;
+  const franchiseTagIds = new Set([
+    ...(team?.franchiseTagsBySeason?.[String(league.season)] ?? []),
+    ...(team?.players
+      .filter((player) => player.tagged && (player.taggedSeason ?? league.season) === league.season)
+      .map((player) => player.id) ?? []),
+  ]);
+  const visiblePlayers = [
+    ...filtered.slice(0, 200),
+    ...filtered.slice(200).filter((player) =>
+      player.tagEligibleTeamId === team?.id || player.matchTeamId === team?.id,
+    ),
+  ];
+  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER PLAYER POOL</p><h3>Find your next move</h3></div><span className="count-pill">{availablePlayers.length} available</span></div><div className="market-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search players or NFL team…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select value={position} onChange={(e) => setPosition(e.target.value)}><option>All</option>{marketPositions.map((pos) => <option key={pos}>{pos}</option>)}</select><select value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}><option value="all">All players</option><option value="rookie">Rookies</option><option value="watchlist">My watchlist</option></select><select aria-label="Sort player pool" value={poolSort} onChange={(e) => setPoolSort(e.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option></select></div>
+    <div className="table-wrap"><table><thead><tr><th>Player</th><th>Position</th><th>Team</th><th>ADP*</th><th>{league.season} PPR points</th><th>Watchlist / max offer</th><th>Waiver bid (FAAB)</th></tr></thead><tbody>
+      {visiblePlayers.map((player) => {
+        const taggedByMyTeam = player.matchTeamId === team?.id;
+        const canTagExpiredPlayer = !!team && (player.tagEligibleTeamId === team.id || taggedByMyTeam);
+        const tagDisabled = league.seasonStarted ||
+          (!taggedByMyTeam && (franchiseTagIds.size >= 3 || !!player.matchTeamId));
+        return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{taggedByMyTeam && <span className="tag-pill">TAGGED</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}</td><td>{hasCurrentSeasonProjections ? formatPoints(player.projectedSeasonPointsPpr) : "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} />{canTagExpiredPlayer && <button className="quiet-button" disabled={tagDisabled} title={taggedByMyTeam ? "Remove franchise tag" : league.seasonStarted ? "Tags are locked once the season starts" : franchiseTagIds.size >= 3 ? "Maximum of 3 franchise tags per season reached" : "Assign matching rights"} onClick={() => toggleFranchiseTag(player)}>{taggedByMyTeam ? "Remove tag" : "Franchise tag"}</button>}<button className="quiet-button" disabled={!team || !!player.matchTeamId} title={player.matchTeamId ? "Tagged players must be acquired through the free-agent auction" : "Claim player"} onClick={() => claim(player)}>Claim</button></div></td></tr>;
+      })}
+      {!filtered.length && <tr><td colSpan={7}><EmptyState title="No players found" text={pool.length ? "Try a different search or filter." : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div><p className="table-note">*ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Tag expired players here before the season starts; the former team receives matching rights. Waiver claims use your bid as the one-year salary/FAAB amount.</p></section></div>;
 }
 
 function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, canManageAllTeams, visible, run }: { league: League; teams: Team[]; pool: PoolPlayer[]; draft: DraftState; myTeam: Team | null; email: string; commissioner: boolean; canManageAllTeams: boolean; visible: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
@@ -688,7 +735,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
   const [years, setYears] = useState(1);
   const [bidStep, setBidStep] = useState(1);
   const [playerSearch, setPlayerSearch] = useState("");
-  const [poolSort, setPoolSort] = useState<"adp" | ProjectionScoring>("adp");
+  const [poolSort, setPoolSort] = useState<PoolSort>("adp");
   const [clock, setClock] = useState(Date.now());
   const auction = draft.auction;
   const hasCurrentSeasonData = league.sleeperProjectionSeason === String(league.season) &&
@@ -1025,7 +1072,7 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       a.name.localeCompare(b.name),
     );
     return hasCurrentSeasonProjections
-      ? sortByProjection(players, poolSort)
+      ? sortByProjection(players)
       : players.sort((a, b) => a.name.localeCompare(b.name));
   }, [pool, draft.rookieOpen, playerSearch, poolSort, hasCurrentSeasonData, hasCurrentSeasonProjections]);
   const teamName = (teamId: string) => teams.find((team) => team.id === teamId)?.name ?? "Unknown team";
@@ -1056,8 +1103,6 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
     : hasCurrentSeasonProjections
       ? `${league.season} season projections`
       : `Season ${league.season} totals not available from Sleeper`;
-  const displayedScoring = poolSort === "adp" ? "ppr" : poolSort;
-  const projectedPoints = (player: PoolPlayer) => projectionPoints(player, displayedScoring);
   const ownCurrentPickIndex = myTeam ? roundPickOrder.indexOf(myTeam.id) : -1;
   const ownCurrentPickPending = ownCurrentPickIndex >= currentPickIndex;
   const myNextPick = myTeam?.picks.filter((pick) =>
@@ -1091,12 +1136,11 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       {auction.bids.length > 0 && <div className="bid-history"><span>Recent bids</span>{auction.bids.slice(-4).reverse().map((entry, index) => <span key={`${entry.at}-${index}`}>{teamName(entry.teamId)} <b>{money(entry.amount)}</b></span>)}</div>}
     </section> : <section className="panel nomination-panel">
       <div className="panel-heading"><div><p className="eyebrow">NOMINATE A PLAYER</p><h3>{draft.rookieOpen ? "Rookie pick board" : "Available player board"}</h3></div><span className="count-pill">{nominationPlayers.length} available</span></div>
-      <div className="nomination-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search name, position, or NFL team" value={playerSearch} onChange={(event) => setPlayerSearch(event.target.value)} /></div><select value={poolSort} onChange={(event) => setPoolSort(event.target.value as typeof poolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option><option value="halfPpr">Sort: Half-PPR season points</option><option value="standard">Sort: Standard season points</option></select></div>
+      <div className="nomination-controls"><div className="searchbox"><Search size={16} /><input placeholder="Search name, position, or NFL team" value={playerSearch} onChange={(event) => setPlayerSearch(event.target.value)} /></div><select value={poolSort} onChange={(event) => setPoolSort(event.target.value as PoolSort)}><option value="adp">Sort: ADP</option><option value="ppr">Sort: PPR season points</option></select></div>
       <p className="table-note">{projectionSeasonLabel}. Points are season totals; *search rank is used when Sleeper has no ADP for this season.</p>
       {nominationPlayers.length ? <div className="nomination-board">{nominationPlayers.map((player) => {
-        const points = projectedPoints(player);
         return <button type="button" className={`nomination-player-row ${playerId === player.id ? "selected" : ""}`} key={player.id} onClick={() => setPlayerId(player.id)}>
-          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}<small>ADP*</small></span><span className="nomination-player-points">{hasCurrentSeasonProjections && typeof points === "number" ? points.toFixed(1) : "—"}<small>{projectionScoringLabel(displayedScoring)} pts</small></span>
+          <span className={`position-chip ${player.position}`}>{player.position}</span><span className="nomination-player-main"><span className="nomination-player-name"><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}</span><small>{player.nflTeam || "NFL team not listed"}</small></span><span className="nomination-player-rank">{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}<small>ADP*</small></span><span className="nomination-player-points">{hasCurrentSeasonProjections && typeof player.projectedSeasonPointsPpr === "number" ? player.projectedSeasonPointsPpr.toFixed(1) : "—"}<small>PPR pts</small></span>
         </button>;
       })}</div> : <EmptyState title="No eligible players found" text={pool.length ? "Try another search." : "Ask the commissioner to refresh the Sleeper player pool."} />}
       {myTeam ? <div className="nomination-footer"><div><b>{myTeam.name}</b><small>{draft.rookieOpen ? (ownPick ? "You are on the clock." : `${expectedPickerId ? teamName(expectedPickerId) : "No team"} is on the clock.`) : `${money(myCapSpace)} current cap space · ${money(annualMaxBid)} max annual bid`}</small></div><button className="primary" disabled={!playerId || !hasRoomForPlayer(myTeam, league) || (draft.rookieOpen && !ownPick)} onClick={() => start(draft.rookieOpen ? "rookie" : "freeAgent")}>Nominate selected <Award size={16} /></button>{!hasRoomForPlayer(myTeam, league) && <span className="muted">Your active roster is full.</span>}</div> : <p className="muted">Ask the commissioner to link your email to a team to participate.</p>}
@@ -1494,14 +1538,8 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
         if (!projectionResponse.ok) throw new Error(`Sleeper ${projectionSeason} Week ${week} projection request failed (${projectionResponse.status}).`);
         return await projectionResponse.json() as Record<string, SleeperProjectionData>;
       }));
-      const seasonTotals = new Map<string, Partial<Pick<PoolPlayer,
-        "projectedSeasonPointsPpr" | "projectedSeasonPointsHalfPpr" | "projectedSeasonPointsStandard"
-      >>>();
-      const pointFields = [
-        ["pts_ppr", "projectedSeasonPointsPpr"],
-        ["pts_half_ppr", "projectedSeasonPointsHalfPpr"],
-        ["pts_std", "projectedSeasonPointsStandard"],
-      ] as const;
+      const seasonTotals = new Map<string, Partial<Pick<PoolPlayer, "projectedSeasonPointsPpr">>>();
+      const pointFields = [["pts_ppr", "projectedSeasonPointsPpr"]] as const;
       for (const projections of weeklyProjections) {
         for (const [id, projection] of Object.entries(projections)) {
           for (const [sourceKey, totalKey] of pointFields) {
@@ -1538,7 +1576,15 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       const byId = new Map(existing.docs.map((item) => [item.id, item.data() as Partial<PoolPlayer>]));
       const refreshed = availablePlayers.map((player) => {
         const previous = byId.get(player.id);
-        return previous?.matchTeamId ? { ...player, matchTeamId: previous.matchTeamId } : player;
+        return {
+          ...player,
+          ...(previous?.matchTeamId ? { matchTeamId: previous.matchTeamId } : {}),
+          ...(previous?.tagEligibleTeamId
+            ? { tagEligibleTeamId: previous.tagEligibleTeamId }
+            : previous?.matchTeamId
+              ? { tagEligibleTeamId: previous.matchTeamId }
+              : {}),
+        };
       });
       for (let i = 0; i < refreshed.length; i += 450) {
         const batch = writeBatch(database);
@@ -1875,23 +1921,40 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       setError("Wait for the player pool refresh to finish before advancing the season.");
       return;
     }
-    if (!window.confirm(`Advance to season ${league.season + 1}? Expired contracts will leave rosters and eligible tagged players will be added to the draft pool.`)) return;
+    if (!window.confirm(`Advance to season ${league.season + 1}? Expired contracts will leave rosters and enter the player pool so their former teams can assign matching rights.`)) return;
     void run(async () => {
       const expired: PoolPlayer[] = [];
+      const nextSeason = league.season + 1;
       for (const team of teams) {
         const staying: Player[] = [];
+        const taggedForNextSeason: string[] = [];
         for (const player of team.players) {
           if (player.yearsRemaining <= 1) {
-            if (player.tagged && player.tagEligible !== false) expired.push({ id: player.id, name: player.name, position: player.position, nflTeam: player.nflTeam, adp: 9999, rookie: player.rookie, matchTeamId: team.id });
+            const tagEligible = player.acquisition !== "waiver" && player.tagEligible !== false;
+            const alreadyTagged = player.tagged && player.tagEligible !== false;
+            expired.push({
+              id: player.id,
+              name: player.name,
+              position: player.position,
+              nflTeam: player.nflTeam,
+              adp: 9999,
+              rookie: player.rookie,
+              ...(tagEligible ? { tagEligibleTeamId: team.id } : {}),
+              ...(alreadyTagged ? { matchTeamId: team.id } : {}),
+            });
+            if (alreadyTagged) taggedForNextSeason.push(player.id);
           } else staying.push({ ...player, yearsRemaining: player.yearsRemaining - 1, tagged: false });
         }
         await updateDoc(doc(database, "leagues", league.id, "teams", team.id), {
           players: staying,
           deadContracts: team.deadContracts.filter((contract) => contract.endSeason > league.season),
           picks: team.picks.filter((pick) => pick.season >= league.season + 1),
+          franchiseTagsBySeason: {
+            ...team.franchiseTagsBySeason,
+            [String(nextSeason)]: taggedForNextSeason,
+          },
         });
       }
-      const nextSeason = league.season + 1;
       await updateDoc(doc(database, "leagues", league.id), { season: nextSeason, seasonStarted: false, sleeperDraftOrder: {} });
       await setDoc(doc(database, "leagues", league.id, "draft", "current"), { ...emptyDraft, lastActorEmail: emailKey(user.email ?? "") });
       if (sleeperId.trim()) {
@@ -1901,7 +1964,9 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
           setError(`Season advanced, but the ${nextSeason} player pool could not be refreshed: ${errorText(cause)}`);
         }
       }
-      for (const player of expired) await setDoc(doc(database, "leagues", league.id, "pool", player.id), player);
+      for (const player of expired) {
+        await setDoc(doc(database, "leagues", league.id, "pool", player.id), player, { merge: true });
+      }
     }, "League advanced to the next season.");
   };
   const assignPicks = (team: Team) => void run(async () => {
