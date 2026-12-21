@@ -177,6 +177,8 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 
 .market-controls { display: flex; gap: 9px; margin-bottom: 14px; }
 .market-controls select { min-width: 110px; padding: 9px 10px; font-size: 10px; }
+.contracts-controls { flex-wrap: wrap; align-items: center; }
+.contracts-controls .searchbox { min-width: 220px; }
 .searchbox { display: flex; flex: 1; align-items: center; gap: 8px; padding-left: 10px; border: 1px solid #354339; border-radius: 7px; color: #849186; background: #111a14; }
 .searchbox input { width: 100%; padding-left: 0; border: 0; box-shadow: none; background: transparent; font-size: 11px; }
 .watch-cell { display: flex; align-items: center; gap: 6px; }

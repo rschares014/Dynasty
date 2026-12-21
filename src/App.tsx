@@ -22,10 +22,12 @@ import {
 import type { DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
 import { fallbackRookieDraftOrder, rookieDraftBoard, rookieDraftPicks } from "./draftBoard";
 import { advanceRookiePick, auctionAward, closeAuction } from "./auction";
+import { contractPlayers, rosterPositionOrder } from "./contracts";
+import type { ContractSort } from "./contracts";
 import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
 import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
-type Tab = "overview" | "team" | "draft" | "market" | "trades" | "commissioner";
+type Tab = "overview" | "team" | "contracts" | "draft" | "market" | "trades" | "commissioner";
 type Member = { role: "owner" | "commissioner"; email: string };
 type SleeperPlayerData = {
   full_name?: string;
@@ -74,7 +76,6 @@ type SleeperTransaction = {
 type PoolSort = "adp" | "ppr";
 const sleeperPoolDataVersion = 2;
 const positions = ["QB", "RB", "WR", "TE", "DEF", "K", "DB"] as const;
-const rosterPositionOrder: Player["position"][] = ["QB", "RB", "WR", "DB", "TE", "DEF", "K"];
 const emptyDraft: DraftState = { freeAgentOpen: false, rookieOpen: false, rookieComplete: false, round: 1, auction: null, pickOrder: [], currentPickIndex: 0, awardedPlayers: [] };
 const sleeperPlayerCacheTtl = 6 * 60 * 60 * 1000;
 const poolPageSize = 100;
@@ -178,6 +179,7 @@ export function App() {
   const [draft, setDraft] = useState<DraftState>(emptyDraft);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [watchlist, setWatchlist] = useState<Record<string, string>>({});
+  const [tradeTargets, setTradeTargets] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<Tab>("overview");
   const [commissionerMode, setCommissionerMode] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -246,7 +248,10 @@ export function App() {
       onSnapshot(collection(database, root, "teams"), (snapshot) => setTeams(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as Team))), (cause) => setError(errorText(cause))),
       onSnapshot(doc(database, root, "draft", "current"), (snapshot) => setDraft(snapshot.exists() ? snapshot.data() as DraftState : emptyDraft), (cause) => setError(errorText(cause))),
       onSnapshot(collection(database, root, "trades"), (snapshot) => setTrades(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as Trade))), (cause) => setError(errorText(cause))),
-      onSnapshot(doc(database, root, "watchlists", email), (snapshot) => setWatchlist(snapshot.exists() ? snapshot.data().players ?? {} : {}), (cause) => setError(errorText(cause))),
+      onSnapshot(doc(database, root, "watchlists", email), (snapshot) => {
+        setWatchlist(snapshot.exists() ? snapshot.data().players ?? {} : {});
+        setTradeTargets(snapshot.exists() ? snapshot.data().tradeTargets ?? {} : {});
+      }, (cause) => setError(errorText(cause))),
     ];
     return () => stops.forEach((stop) => stop());
   }, [league?.id, member, email]);
@@ -397,6 +402,7 @@ export function App() {
   const nav: { id: Tab; label: string; icon: typeof Activity }[] = [
     { id: "overview", label: "League", icon: Activity },
     { id: "team", label: "My team", icon: Shield },
+    { id: "contracts", label: "Contracts", icon: ClipboardList },
     { id: "draft", label: "Draft room", icon: Award },
     { id: "market", label: "Player pool", icon: Search },
     { id: "trades", label: "Trades", icon: ArrowLeftRight },
@@ -419,6 +425,7 @@ export function App() {
         {(error || notice) && <div className={error ? "banner error-banner" : "banner success-banner"}>{error || notice}<button onClick={() => { setError(""); setNotice(""); }}><X size={15} /></button></div>}
         {tab === "overview" && <Overview league={league} teams={teams} myTeam={myTeam} draft={draft} setTab={setTab} />}
         {tab === "team" && <TeamView league={league} teams={teams} team={myTeam} ownerTeam={myTeam} commissioner={commissioner} run={run} />}
+        {tab === "contracts" && <ContractsView league={league} teams={teams} email={email} targets={tradeTargets} run={run} />}
         <DraftRoom league={league} teams={teams} pool={pool} draft={draft} myTeam={myTeam} email={email} commissioner={commissioner} canManageAllTeams={isCommissioner} visible={tab === "draft"} poolHasMore={poolHasMore} poolLoading={poolLoading} poolLoadingMore={poolLoadingMore} loadMorePool={loadMorePool} run={run} />
         {tab === "market" && <Market league={league} pool={pool} team={myTeam} email={email} watchlist={watchlist} poolHasMore={poolHasMore} poolLoading={poolLoading} poolLoadingMore={poolLoadingMore} loadMorePool={loadMorePool} setError={setError} run={run} />}
         {tab === "trades" && <TradesView league={league} teams={teams} trades={trades} myTeam={myTeam} email={email} commissioner={commissioner} run={run} />}
@@ -759,11 +766,11 @@ function Market({ league, pool, team, email, watchlist, poolHasMore, poolLoading
     const players = { ...watchlist };
     if (player.id in players) delete players[player.id];
     else players[player.id] = "";
-    await setDoc(doc(db, "leagues", league.id, "watchlists", email), { players });
+    await setDoc(doc(db, "leagues", league.id, "watchlists", email), { players }, { mergeFields: ["players"] });
   }, "Watchlist updated.");
   const setNote = (player: PoolPlayer, note: string) => void run(async () => {
     if (!db) return;
-    await setDoc(doc(db, "leagues", league.id, "watchlists", email), { players: { ...watchlist, [player.id]: note } });
+    await setDoc(doc(db, "leagues", league.id, "watchlists", email), { players: { ...watchlist, [player.id]: note } }, { mergeFields: ["players"] });
   }, "Maximum offer note saved.");
   const toggleFranchiseTag = (player: PoolPlayer) => void run(async () => {
     if (!db || !team) throw new Error("Your team must be connected to assign franchise-tag rights.");
@@ -857,6 +864,40 @@ function Market({ league, pool, team, email, watchlist, poolHasMore, poolLoading
         return <tr key={player.id}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.rookie && <span className="rookie-pill"><Star size={10} /> ROOKIE</span>}{taggedByMyTeam && <span className="tag-pill">TAGGED</span>}</div></td><td>{player.position}</td><td>{player.nflTeam || "—"}</td><td>{displayAdp(hasCurrentSeasonData ? playerAdp(player) : player.searchRank ?? player.adp)}</td><td>{hasCurrentSeasonProjections ? formatPoints(player.projectedSeasonPointsPpr) : "—"}</td><td><div className="watch-cell"><button className={player.id in watchlist ? "star-button active" : "star-button"} onClick={() => toggleWatch(player)} aria-label="Toggle watchlist"><Star size={16} /></button><input placeholder="Max $" defaultValue={watchlist[player.id] ?? ""} onBlur={(e) => player.id in watchlist && setNote(player, e.target.value)} /></div></td><td><div className="watch-cell"><input aria-label="Waiver bid" type="number" min="1" max={team ? Math.max(1, league.salaryCap - capUsed(team, league.season)) : 1} value={waiverBid} onChange={(e) => setWaiverBid(Number(e.target.value))} />{canTagExpiredPlayer && <button className="quiet-button" disabled={tagDisabled} title={taggedByMyTeam ? "Remove franchise tag" : league.seasonStarted ? "Tags are locked once the season starts" : franchiseTagIds.size >= 3 ? "Maximum of 3 franchise tags per season reached" : "Assign matching rights"} onClick={() => toggleFranchiseTag(player)}>{taggedByMyTeam ? "Remove tag" : "Franchise tag"}</button>}<button className="quiet-button" disabled={!team || !!player.matchTeamId} title={player.matchTeamId ? "Tagged players must be acquired through the free-agent auction" : "Claim player"} onClick={() => claim(player)}>Claim</button></div></td></tr>;
       })}
       {!filtered.length && <tr><td colSpan={7}><EmptyState title={poolLoading ? "Loading player pool" : "No players found"} text={poolLoading ? "Loading the first page of players." : availablePlayers.length ? (poolHasMore ? "Try another search or load more players." : "Try a different search or filter.") : "Ask the commissioner to refresh the Sleeper player pool."} /></td></tr>}</tbody></table></div>{poolHasMore && <div className="pool-pagination"><button className="quiet-button" disabled={poolLoadingMore} onClick={() => void loadMorePool()}>{poolLoadingMore ? "Loading more players…" : `Load more players (${pool.length} loaded)`}</button></div>}<p className="table-note">Search and sorting apply to loaded players; load more to include additional players. *ADP comes from Sleeper’s projections for the league season; Sleeper search rank is shown if season ADP is unavailable. Season points total Sleeper’s regular-season weekly projections. Tag expired players here before the season starts; the former team receives matching rights. Waiver claims use your bid as the one-year salary/FAAB amount.</p></section></div>;
+}
+
+function ContractsView({ league, teams, email, targets, run }: { league: League; teams: Team[]; email: string; targets: Record<string, boolean>; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {
+  const [query, setQuery] = useState("");
+  const [position, setPosition] = useState("All");
+  const [targetsOnly, setTargetsOnly] = useState(false);
+  const [sort, setSort] = useState<ContractSort>("position");
+  const players = useMemo(() => contractPlayers(teams, league.season, query, position, targetsOnly, targets, sort), [teams, league.season, query, position, targetsOnly, targets, sort]);
+  const toggleTarget = (player: Player) => void run(async () => {
+    if (!db) throw new Error("The database is not available.");
+    const ref = doc(db, "leagues", league.id, "watchlists", email);
+    await runTransaction(db, async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      const current: Record<string, boolean> = snapshot.exists() ? snapshot.data().tradeTargets ?? {} : {};
+      const next = { ...current };
+      if (next[player.id]) delete next[player.id];
+      else next[player.id] = true;
+      transaction.set(ref, { tradeTargets: next }, { mergeFields: ["tradeTargets"] });
+    });
+  });
+  return <div className="view-stack"><section className="panel">
+    <div className="panel-heading"><div><p className="eyebrow">LEAGUE-WIDE</p><h3>Player contracts</h3></div><span className="count-pill">{players.length} players</span></div>
+    <div className="market-controls contracts-controls">
+      <div className="searchbox"><Search size={16} /><input aria-label="Search contracts" placeholder="Search player, NFL team, or owner…" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
+      <select aria-label="Filter by position" value={position} onChange={(event) => setPosition(event.target.value)}><option>All</option>{rosterPositionOrder.map((item) => <option key={item}>{item}</option>)}</select>
+      <select aria-label="Sort contracts" value={sort} onChange={(event) => setSort(event.target.value as ContractSort)}><option value="position">Sort: Position</option><option value="name">Sort: Name</option><option value="salary">Sort: Salary</option><option value="years">Sort: Years remaining</option></select>
+      <label className="check-label"><input type="checkbox" checked={targetsOnly} onChange={(event) => setTargetsOnly(event.target.checked)} /> My targets</label>
+    </div>
+    <div className="table-wrap"><table><thead><tr><th>Player</th><th>NFL team</th><th>Rostered by</th><th>Status</th><th>Salary / year</th><th>Years left</th><th>Ends after</th><th>Remaining value</th><th>Trade target</th></tr></thead><tbody>
+      {players.map(({ team, player }) => <tr key={`${team.id}-${player.id}`}><td><div className="player-cell"><span className={`position-chip ${player.position}`}>{player.position}</span><b>{player.name}</b>{player.onTradeBlock && <span className="trade-block-pill">TRADE BLOCK</span>}</div></td><td>{player.nflTeam || "—"}</td><td>{team.name}</td><td>{player.status === "active" ? "Active" : player.status}</td><td>{money(player.salary)}</td><td>{player.yearsRemaining}</td><td>{player.contractEndSeason}</td><td>{money(player.salary * player.yearsRemaining)}</td><td><button className={targets[player.id] ? "star-button active" : "star-button"} aria-label={`${targets[player.id] ? "Remove" : "Add"} ${player.name} ${targets[player.id] ? "from" : "as"} trade target`} aria-pressed={!!targets[player.id]} onClick={() => toggleTarget(player)}><Star size={16} /></button></td></tr>)}
+      {!players.length && <tr><td colSpan={9}><EmptyState title="No contracts found" text="Try a different search or filter." /></td></tr>}
+    </tbody></table></div>
+    <p className="table-note">Remaining value is annual salary multiplied by years left. Targets are separate from the league-wide trade block and visible only to you and the commissioner.</p>
+  </section></div>;
 }
 
 function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, canManageAllTeams, visible, poolHasMore, poolLoading, poolLoadingMore, loadMorePool, run }: { league: League; teams: Team[]; pool: PoolPlayer[]; draft: DraftState; myTeam: Team | null; email: string; commissioner: boolean; canManageAllTeams: boolean; visible: boolean; poolHasMore: boolean; poolLoading: boolean; poolLoadingMore: boolean; loadMorePool: () => Promise<void>; run: (action: () => Promise<void>, success?: string) => Promise<void> }) {

@@ -28,6 +28,7 @@ Connect this repository to Netlify. The checked-in `netlify.toml` runs `npm run 
 
 - The active roster limit defaults to 25; IR (3) and Taxi (3) are separate extra slots. Taxi assignments require a rookie.
 - League members can view every team’s roster, current cap space, and five-year cap outlook; only the team owner or an active commissioner can make roster changes.
+- The Contracts tab lists all rostered players under contract, with position sorting and filtering, annual salary, remaining years and value, and trade targets visible only to the manager and commissioner. Targets are separate from the public trade block and the free-agent watchlist.
 - Auction salary is an annual cap charge. Cutting an unexpired player moves the remaining annual charges to dead money.
 - Contract years can be set from 1–5 during auctions and edited by the owner before the season is locked.
 - Rookie auction nominees must be rookies (DB-position players are excluded) and the current-round pick owner nominates. Each nomination starts with 20 seconds; every valid bid resets the timer to 10 seconds. After matching rights are resolved or expire, the player is automatically added to the winning roster and the draft advances through all three rounds. If nobody bids, the nominator wins at $1 for one year, subject to any other team's matching rights. The pick owner cannot bid and may match the winning salary at a 10% discount.
