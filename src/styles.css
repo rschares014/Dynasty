@@ -120,6 +120,20 @@ code { color: var(--green); font-family: var(--mono); font-size: .88em; }
 .team-stats { display: flex; gap: clamp(18px, 4vw, 50px); }
 .team-stats span { color: #89978b; font-size: 10px; }
 .team-stats strong { display: block; margin-top: 6px; color: var(--text); font: 600 15px var(--mono); white-space: nowrap; }
+.roster-layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); grid-template-rows: min-content min-content minmax(min-content, 1fr); align-items: start; gap: 18px; }
+.roster-layout > .panel { min-width: 0; }
+.roster-active { grid-row: 1 / 4; }
+.roster-dead .dead-row { flex-wrap: wrap; }
+.roster-section:not(.roster-active) table { white-space: normal; }
+.roster-section:not(.roster-active) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.roster-section:not(.roster-active) tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; padding: 10px 0; border-bottom: 1px solid #26342a; }
+.roster-section:not(.roster-active) tbody tr:last-child { border-bottom: 0; }
+.roster-section:not(.roster-active) td { padding: 0; border: 0; }
+.roster-section:not(.roster-active) td:first-child { width: 100%; }
+.roster-section:not(.roster-active) .player-cell { flex-wrap: wrap; }
+.roster-section:not(.roster-active) td:nth-child(5)::before { content: "Salary: "; color: var(--muted); }
+.roster-section:not(.roster-active) td:nth-child(6)::before { content: "Years: "; color: var(--muted); }
+.roster-section:not(.roster-active) td:nth-child(7)::before { content: "Through: "; color: var(--muted); }
 .cap-space-positive { color: #b9e798; }
 .cap-space-negative { color: #f0a29b; }
 .cap-meter { width: 110px; height: 5px; overflow: hidden; border-radius: 3px; background: #2b392e; }
@@ -397,6 +411,8 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
   .main-content { width: calc(100% - 215px); padding-right: 22px; padding-left: 22px; }
   .metric-grid { grid-template-columns: repeat(2, 1fr); }
   .team-admin-row { grid-template-columns: minmax(130px, 1fr) minmax(85px, .65fr) 70px 80px auto auto auto auto; gap: 6px; }
+  .roster-layout { grid-template-columns: 1fr; grid-template-rows: none; }
+  .roster-active { grid-row: auto; }
 }
 @media (max-width: 760px) {
   .app-shell { display: block; padding-bottom: 59px; }

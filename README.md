@@ -27,6 +27,7 @@ Connect this repository to Netlify. The checked-in `netlify.toml` runs `npm run 
 ## Current league behavior
 
 - The active roster limit defaults to 25; IR (3) and Taxi (3) are separate extra slots. Taxi assignments require a rookie.
+- My Team shows the active roster separately from Taxi, IR, and dead cap contracts; roster slot and contract controls remain available in each player section.
 - League members can view every team’s roster, current cap space, and five-year cap outlook; only the team owner or an active commissioner can make roster changes.
 - The Contracts tab lists all rostered players under contract, with position sorting and filtering, annual salary, remaining years and value, and trade targets visible only to the manager and commissioner. Targets are separate from the public trade block and the free-agent watchlist.
 - Auction salary is an annual cap charge. Cutting an unexpired player moves the remaining annual charges to dead money.
@@ -36,7 +37,7 @@ Connect this repository to Netlify. The checked-in `netlify.toml` runs `npm run 
 - The draft room's current-season board shows three rounds of pick owners and nominated players, including traded picks. Results recorded before pick-level tracking are shown as unavailable; the board refreshes when the season advances.
 - After a player's contract expires, the former team can assign up to three franchise tags from the offseason player pool before the season starts. Removing a tag frees that slot. Tagged free agents give the former team matching rights; that team cannot bid on that player.
 - Waiver claims use the manager’s entered bid as the one-year salary/FAAB amount and are marked as waiver acquisitions; waiver players do not receive franchise-tag rights.
-- A trade proposal can include players and draft picks. Expand an offer to see its assets and projected cap impact for both teams. The target manager accepts or declines; a commissioner finalizes accepted trades after checking cap and roster limits. Proposers may delete their offers for everyone. Season advancement removes offers other than accepted trades awaiting finalization. Older offers containing picks without saved identities must be recreated before acceptance or finalization.
+- A trade proposal can include players and draft picks. Expand an offer to see its assets and projected cap impact for both teams. The target manager accepts or declines; declined offers are hidden from trade history. A commissioner finalizes accepted trades after checking cap and roster limits. Proposers may delete their offers for everyone. Season advancement removes offers other than accepted trades awaiting finalization. Older offers containing picks without saved identities must be recreated before acceptance or finalization.
 - Team owners can put rostered players on a league-wide trade block, visible to all owners in the Trades tab.
 - Commissioners can sync original and traded rookie picks for the next two seasons from Sleeper. The next season’s projected pick slots use non-playoff teams by Max PF followed by playoff teams by Max PF; owners see their picks in My Team.
 - The player pool and draft room can sort by the league season’s ADP or PPR season-long projected points.

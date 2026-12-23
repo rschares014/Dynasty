@@ -23,6 +23,13 @@ test("projects both teams' cap over future seasons including dead contracts", ()
   assert.deepEqual(result[1], { season: 2027, fromBefore: 75, toBefore: 100, fromSpace: 95, toSpace: 80, fromChange: 20, toChange: -20 });
 });
 
+test("projects negative remaining cap for either team after a trade", () => {
+  const receiverOverCap = tradeCapProjection({ season: 2026, salaryCap: 15 }, a, b, ["one"], []);
+  assert.equal(receiverOverCap[0].toSpace, -15);
+  const proposerOverCap = tradeCapProjection({ season: 2026, salaryCap: 15 }, a, b, [], ["two"]);
+  assert.equal(proposerOverCap[0].fromSpace, -20);
+});
+
 test("snapshot retains the offered player contract independently of roster changes", () => {
   const snapshot = tradePlayerDetails(a.players);
   assert.equal(snapshot[0].name, "one");
