@@ -293,6 +293,16 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .asset-option > span { color: #c8d2c9; font-size: 10px; }
 .asset-option small { display: block; margin-top: 3px; color: #839084; font-size: 9px; }
 .trade-list { display: flex; flex-direction: column; }
+.trade-offer { border-top: 1px solid #2b382d; }
+.trade-offer summary { display: flex; align-items: center; gap: 13px; padding: 12px 0; cursor: pointer; list-style: none; }
+.trade-offer summary::-webkit-details-marker { display: none; }
+.trade-offer summary > span:first-child { flex: 1; }
+.trade-offer summary b, .trade-offer-side b { font-size: 11px; }
+.trade-offer summary small, .trade-offer-side small { display: block; margin-top: 4px; color: #849186; font-size: 10px; }
+.trade-offer-details { display: grid; gap: 10px; }
+.trade-offer-side { display: grid; align-content: start; gap: 10px; padding: 12px; border: 1px solid #2d3b30; border-radius: 8px; background: #141d16; font-size: 11px; }
+.trade-offer-side h4 { margin: 0; font-size: 11px; }
+.trade-offer-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 0; }
 .trade-row { display: flex; align-items: center; gap: 13px; padding: 12px 0; border-top: 1px solid #2b382d; }
 .trade-row > div:first-child { flex: 1; }
 .trade-row b { font-size: 11px; }

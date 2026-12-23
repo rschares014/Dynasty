@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, FormEvent, SetStateAction } from "react";
 import {
-  addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, onSnapshot, orderBy,
+  collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, onSnapshot, orderBy,
   query as firestoreQuery, runTransaction, setDoc, startAfter, updateDoc, where, writeBatch,
 } from "firebase/firestore";
 import type { DocumentData, QueryDocumentSnapshot, Unsubscribe } from "firebase/firestore";
@@ -24,6 +24,7 @@ import { fallbackRookieDraftOrder, rookieDraftBoard, rookieDraftPicks } from "./
 import { advanceRookiePick, auctionAward, closeAuction } from "./auction";
 import { contractPlayers, rosterPositionOrder } from "./contracts";
 import type { ContractSort } from "./contracts";
+import { samePick, shouldRemoveTrade, tradeAssetsAvailable, tradeAvailable, tradeCapProjection, tradePlayerDetails } from "./tradeDetails";
 import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
 import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
 
@@ -940,17 +941,16 @@ function DraftRoom({ league, teams, pool, draft, myTeam, email, commissioner, ca
       if (currentDraft.auction) throw new Error("Another player is already on the block.");
       if (!hasRoomForPlayer(currentTeam, league)) throw new Error("Your active roster is full.");
       if (maxAnnualSalary(currentTeam, league, 1) < 1) throw new Error("You need at least $1 of cap space to nominate a player.");
-      const pickOrder = currentDraft.pickOrder?.length ? currentDraft.pickOrder : rookieDraftOrder(teams, league.season, currentDraft.round, league);
+      const pickOrder = currentDraft.pickOrder ?? [];
       const pickIndex = currentDraft.currentPickIndex ?? 0;
+      if (kind === "rookie" && !pickOrder.length) throw new Error("The commissioner must configure and reopen the rookie draft before a player can be nominated.");
       if (kind === "rookie" && pickOrder[pickIndex] !== currentTeam.id) throw new Error(`It is ${teams.find((item) => item.id === pickOrder[pickIndex])?.name ?? "another team's"} turn to nominate.`);
       if (kind === "rookie" && (!player.rookie || player.position === "DB")) {
         throw new Error("Only non-DB rookies are eligible for the rookie draft.");
       }
       if (kind === "freeAgent" && !currentDraft.freeAgentOpen) throw new Error("The free agent draft is closed.");
       if (kind === "rookie" && !currentDraft.rookieOpen) throw new Error("The rookie draft is closed.");
-      transaction.set(draftRef, {
-        ...currentDraft,
-        ...(kind === "rookie" ? { pickOrder, currentPickIndex: pickIndex } : {}),
+      transaction.update(draftRef, {
         auction: {
           kind, status: "bidding", player, bids: [],
           topBid: { teamId: currentTeam.id, amount: 0, email, at: Date.now() },
@@ -1365,53 +1365,73 @@ function TradesView({ league, teams, trades, myTeam, email, commissioner, run }:
   const [targetId, setTargetId] = useState("");
   const [givePlayers, setGivePlayers] = useState<string[]>([]);
   const [receivePlayers, setReceivePlayers] = useState<string[]>([]);
-  const [givePicks, setGivePicks] = useState<number[]>([]);
-  const [receivePicks, setReceivePicks] = useState<number[]>([]);
+  const [givePicks, setGivePicks] = useState<DraftPick[]>([]);
+  const [receivePicks, setReceivePicks] = useState<DraftPick[]>([]);
   const target = teams.find((team) => team.id === targetId);
   const tradeBlockPlayers = teams.flatMap((team) =>
     team.players
       .filter((player) => player.status !== "cut" && player.onTradeBlock)
       .map((player) => ({ team, player })),
   ).sort((a, b) => a.player.name.localeCompare(b.player.name) || a.team.name.localeCompare(b.team.name));
-  const tradeCapImpact = myTeam && target
-    ? Array.from({ length: 5 }, (_, offset) => {
-      const season = league.season + offset;
-      const yourIncoming = target.players.filter((player) => receivePlayers.includes(player.id));
-      const yourOutgoing = myTeam.players.filter((player) => givePlayers.includes(player.id));
-      const yourAfter = { ...myTeam, players: [...myTeam.players.filter((player) => !givePlayers.includes(player.id)), ...yourIncoming] };
-      const theirAfter = { ...target, players: [...target.players.filter((player) => !receivePlayers.includes(player.id)), ...yourOutgoing] };
-      const yourBeforeSpace = league.salaryCap - capUsed(myTeam, season);
-      const yourAfterSpace = league.salaryCap - capUsed(yourAfter, season);
-      const theirBeforeSpace = league.salaryCap - capUsed(target, season);
-      const theirAfterSpace = league.salaryCap - capUsed(theirAfter, season);
-      return {
-        season,
-        yourBeforeSpace,
-        yourAfterSpace,
-        yourChange: yourAfterSpace - yourBeforeSpace,
-        theirBeforeSpace,
-        theirAfterSpace,
-        theirChange: theirAfterSpace - theirBeforeSpace,
-      };
-    })
-    : [];
+  const tradeCapImpact = myTeam && target ? tradeCapProjection(league, myTeam, target, givePlayers, receivePlayers) : [];
   const submit = () => void run(async () => {
     if (!db || !myTeam || !target) throw new Error("Choose a team to trade with.");
     const database = db;
     if (!givePlayers.length && !receivePlayers.length && !givePicks.length && !receivePicks.length) throw new Error("Select at least one player or draft pick.");
-    await addDoc(collection(database, "leagues", league.id, "trades"), {
-      proposerTeamId: myTeam.id, targetTeamId: target.id, proposerEmail: email,
-      targetEmail: emailKey(target.ownerEmail), givePlayerIds: givePlayers, receivePlayerIds: receivePlayers,
-      givePickIndexes: givePicks, receivePickIndexes: receivePicks, status: "pending", createdAt: Date.now(),
+    const givePickIndexes = givePicks.map((pick) => myTeam.picks.findIndex((current) => samePick(current, pick)));
+    const receivePickIndexes = receivePicks.map((pick) => target.picks.findIndex((current) => samePick(current, pick)));
+    if (givePickIndexes.includes(-1) || receivePickIndexes.includes(-1)) throw new Error("A selected pick no longer exists.");
+    const tradeRef = doc(collection(database, "leagues", league.id, "trades"));
+    await runTransaction(database, async (transaction) => {
+      const [fromSnap, toSnap, leagueSnap] = await Promise.all([
+        transaction.get(doc(database, "leagues", league.id, "teams", myTeam.id)),
+        transaction.get(doc(database, "leagues", league.id, "teams", target.id)),
+        transaction.get(doc(database, "leagues", league.id)),
+      ]);
+      if (!fromSnap.exists() || !toSnap.exists() || !leagueSnap.exists() || leagueSnap.data().season !== league.season) throw new Error("League or team data changed. Refresh and retry.");
+      const from = { id: fromSnap.id, ...fromSnap.data() } as Team;
+      const to = { id: toSnap.id, ...toSnap.data() } as Team;
+      if (!tradeAssetsAvailable(from, givePlayers, givePickIndexes, givePicks) || !tradeAssetsAvailable(to, receivePlayers, receivePickIndexes, receivePicks)) throw new Error("One or more selected assets changed. Review the offer and try again.");
+      transaction.set(tradeRef, {
+        proposerTeamId: from.id, targetTeamId: to.id, proposerEmail: email,
+        targetEmail: emailKey(to.ownerEmail), givePlayerIds: givePlayers, receivePlayerIds: receivePlayers,
+        givePickIndexes, receivePickIndexes,
+        givePlayerDetails: tradePlayerDetails(from.players.filter((player) => givePlayers.includes(player.id))),
+        receivePlayerDetails: tradePlayerDetails(to.players.filter((player) => receivePlayers.includes(player.id))),
+        givePicks, receivePicks, season: league.season,
+        status: "pending", createdAt: Date.now(),
+      });
     });
     setGivePlayers([]); setReceivePlayers([]); setGivePicks([]); setReceivePicks([]);
   }, "Trade offer sent.");
   const respond = (trade: Trade, status: "accepted" | "declined") => void run(async () => {
     if (!db) return;
     const database = db;
-    if (trade.targetEmail !== email && trade.proposerEmail !== email && !commissioner) throw new Error("You are not part of this trade.");
-    await updateDoc(doc(database, "leagues", league.id, "trades", trade.id), { status });
+    if (trade.targetEmail !== email && !commissioner) throw new Error("Only the recipient can respond to this offer.");
+    await runTransaction(database, async (transaction) => {
+      const ref = doc(database, "leagues", league.id, "trades", trade.id);
+      const snapshot = await transaction.get(ref);
+      if (!snapshot.exists() || snapshot.data().status !== "pending") throw new Error("This offer is no longer pending.");
+      const current = { id: snapshot.id, ...snapshot.data() } as Trade;
+      if (status === "accepted") {
+        const [fromSnap, toSnap, leagueSnap] = await Promise.all([
+          transaction.get(doc(database, "leagues", league.id, "teams", current.proposerTeamId)),
+          transaction.get(doc(database, "leagues", league.id, "teams", current.targetTeamId)),
+          transaction.get(doc(database, "leagues", league.id)),
+        ]);
+        if (!leagueSnap.exists() || (current.season !== undefined && current.season !== leagueSnap.data().season)) throw new Error("This offer belongs to a previous season.");
+        if (!fromSnap.exists() || !toSnap.exists() || !tradeAvailable(current, { id: fromSnap.id, ...fromSnap.data() } as Team, { id: toSnap.id, ...toSnap.data() } as Team)) throw new Error("An asset is unavailable or a legacy pick cannot be verified. Ask for a new offer.");
+      }
+      transaction.update(ref, { status });
+    });
   }, status === "accepted" ? "Trade accepted. Commissioner must finalize the roster transfer." : "Trade declined.");
+  const deleteOffer = (trade: Trade) => {
+    if (!window.confirm("Delete this trade offer for everyone?")) return;
+    void run(async () => {
+      if (!db || trade.proposerEmail !== email) throw new Error("Only the proposer can delete this offer.");
+      await deleteDoc(doc(db, "leagues", league.id, "trades", trade.id));
+    }, "Trade offer deleted.");
+  };
   const finalize = (trade: Trade) => void run(async () => {
     if (!db || !commissioner) throw new Error("Only the commissioner can finalize a trade.");
     const database = db;
@@ -1427,20 +1447,22 @@ function TradesView({ league, teams, trades, myTeam, email, commissioner, run }:
       if (!fromSnap.exists() || !toSnap.exists() || !tradeSnap.exists() || tradeSnap.data().status !== "accepted") throw new Error("Trade has changed; refresh and try again.");
       const a = { id: fromSnap.id, ...fromSnap.data() } as Team;
       const b = { id: toSnap.id, ...toSnap.data() } as Team;
-      const movedA = a.players.filter((player) => trade.givePlayerIds.includes(player.id)).map((player) => ({ ...player, onTradeBlock: false }));
-      const movedB = b.players.filter((player) => trade.receivePlayerIds.includes(player.id)).map((player) => ({ ...player, onTradeBlock: false }));
-      if (movedA.length !== trade.givePlayerIds.length || movedB.length !== trade.receivePlayerIds.length) throw new Error("One or more players are no longer available.");
-      const nextA: Team = { ...a, players: [...a.players.filter((player) => !trade.givePlayerIds.includes(player.id)), ...movedB] };
-      const nextB: Team = { ...b, players: [...b.players.filter((player) => !trade.receivePlayerIds.includes(player.id)), ...movedA] };
-      const movedPicksA = trade.givePickIndexes.map((index) => a.picks[index]);
-      const movedPicksB = trade.receivePickIndexes.map((index) => b.picks[index]);
+      const currentTrade = { id: tradeSnap.id, ...tradeSnap.data() } as Trade;
+      if (!tradeAvailable(currentTrade, a, b)) throw new Error("An asset is unavailable or a legacy pick cannot be verified. Ask for a new offer.");
+      const movedA = a.players.filter((player) => currentTrade.givePlayerIds.includes(player.id)).map((player) => ({ ...player, onTradeBlock: false }));
+      const movedB = b.players.filter((player) => currentTrade.receivePlayerIds.includes(player.id)).map((player) => ({ ...player, onTradeBlock: false }));
+      if (movedA.length !== currentTrade.givePlayerIds.length || movedB.length !== currentTrade.receivePlayerIds.length) throw new Error("One or more players are no longer available.");
+      const nextA: Team = { ...a, players: [...a.players.filter((player) => !currentTrade.givePlayerIds.includes(player.id)), ...movedB] };
+      const nextB: Team = { ...b, players: [...b.players.filter((player) => !currentTrade.receivePlayerIds.includes(player.id)), ...movedA] };
+      const movedPicksA = currentTrade.givePicks ?? [];
+      const movedPicksB = currentTrade.receivePicks ?? [];
       if (movedPicksA.some((pick) => !pick || pick.ownerTeamId !== a.id) || movedPicksB.some((pick) => !pick || pick.ownerTeamId !== b.id)) throw new Error("A draft pick in this trade has changed owners.");
       nextA.picks = [
-        ...a.picks.filter((_, index) => !trade.givePickIndexes.includes(index)),
+        ...a.picks.filter((pick) => !movedPicksA.some((item) => samePick(item, pick))),
         ...movedPicksB.map((pick) => ({ ...pick, ownerTeamId: a.id })),
       ];
       nextB.picks = [
-        ...b.picks.filter((_, index) => !trade.receivePickIndexes.includes(index)),
+        ...b.picks.filter((pick) => !movedPicksB.some((item) => samePick(item, pick))),
         ...movedPicksA.map((pick) => ({ ...pick, ownerTeamId: b.id })),
       ];
       for (const team of [nextA, nextB]) {
@@ -1454,16 +1476,52 @@ function TradesView({ league, teams, trades, myTeam, email, commissioner, run }:
       transaction.update(tradeRef, { status: "completed" });
     });
   }, "Trade finalized. Both rosters and pick ledgers were updated.");
-  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">LEAGUE-WIDE</p><h3>Trade block</h3></div><span className="count-pill">{tradeBlockPlayers.length} players</span></div>{tradeBlockPlayers.length ? <div className="trade-block-list">{tradeBlockPlayers.map(({ team, player }) => <div className="trade-block-player" key={`${team.id}-${player.id}`}><div className="trade-block-player-name"><span className={`position-chip ${player.position}`}>{player.position}</span><div><b>{player.name}</b><small>{team.name} · {player.nflTeam || "NFL team not set"}</small></div></div><div className="trade-block-details"><span>{money(player.salary)} / yr</span><span>{player.yearsRemaining} {player.yearsRemaining === 1 ? "year" : "years"} left</span><span>{player.status === "IR" ? "IR" : player.status === "Taxi" ? "Taxi" : "Active"}</span></div></div>)}</div> : <EmptyState title="No players on the trade block" text="Owners can add rostered players from their team page." />}</section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">TRADE CENTER</p><h3>Build a deal</h3></div><ArrowLeftRight size={19} className="muted-icon" /></div>{myTeam ? <div className="trade-builder"><label>Trade with<select value={targetId} onChange={(e) => setTargetId(e.target.value)}><option value="">Select a team</option>{teams.filter((team) => team.id !== myTeam.id).map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}</select></label>{target && <div className="trade-columns"><TradeAssets label={`You send · ${myTeam.name}`} team={myTeam} selectedPlayers={givePlayers} setSelectedPlayers={setGivePlayers} selectedPicks={givePicks} setSelectedPicks={setGivePicks} /><TradeAssets label={`${target.name} sends`} team={target} selectedPlayers={receivePlayers} setSelectedPlayers={setReceivePlayers} selectedPicks={receivePicks} setSelectedPicks={setReceivePicks} /></div>}
-      {target && <div className="trade-cap-panel"><h4>Projected cap impact</h4>{givePlayers.length || receivePlayers.length ? <div className="table-wrap"><table><thead><tr><th>Season</th><th>Your space</th><th>Change</th><th>{target.name} space</th><th>Change</th></tr></thead><tbody>{tradeCapImpact.map(({ season, yourBeforeSpace, yourAfterSpace, yourChange, theirBeforeSpace, theirAfterSpace, theirChange }) => <tr key={season}><td>{season}{season === league.season ? " · current" : ""}</td><td>{money(yourBeforeSpace)} → {money(yourAfterSpace)}</td><td className={yourChange >= 0 ? "cap-space-positive" : "cap-space-negative"}>{capChangeText(yourChange)}</td><td>{money(theirBeforeSpace)} → {money(theirAfterSpace)}</td><td className={theirChange >= 0 ? "cap-space-positive" : "cap-space-negative"}>{capChangeText(theirChange)}</td></tr>)}</tbody></table></div> : <p className="table-note">Draft picks do not affect salary cap. Select players to preview current and future cap space.</p>}<p className="table-note">Future estimates assume no other moves or contract changes. Dead money stays with its current team; only current-season cap is checked when finalized.</p></div>}
+  return <div className="view-stack"><section className="panel"><div className="panel-heading"><div><p className="eyebrow">LEAGUE-WIDE</p><h3>Trade block</h3></div><span className="count-pill">{tradeBlockPlayers.length} players</span></div>{tradeBlockPlayers.length ? <div className="trade-block-list">{tradeBlockPlayers.map(({ team, player }) => <div className="trade-block-player" key={`${team.id}-${player.id}`}><div className="trade-block-player-name"><span className={`position-chip ${player.position}`}>{player.position}</span><div><b>{player.name}</b><small>{team.name} · {player.nflTeam || "NFL team not set"}</small></div></div><div className="trade-block-details"><span>{money(player.salary)} / yr</span><span>{player.yearsRemaining} {player.yearsRemaining === 1 ? "year" : "years"} left</span><span>{player.status === "IR" ? "IR" : player.status === "Taxi" ? "Taxi" : "Active"}</span></div></div>)}</div> : <EmptyState title="No players on the trade block" text="Owners can add rostered players from their team page." />}</section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">TRADE CENTER</p><h3>Build a deal</h3></div><ArrowLeftRight size={19} className="muted-icon" /></div>{myTeam ? <div className="trade-builder"><label>Trade with<select value={targetId} onChange={(e) => { setTargetId(e.target.value); setGivePlayers([]); setReceivePlayers([]); setGivePicks([]); setReceivePicks([]); }}><option value="">Select a team</option>{teams.filter((team) => team.id !== myTeam.id).map((team) => <option value={team.id} key={team.id}>{team.name}</option>)}</select></label>{target && <div className="trade-columns"><TradeAssets label={`You send · ${myTeam.name}`} team={myTeam} selectedPlayers={givePlayers} setSelectedPlayers={setGivePlayers} selectedPicks={givePicks} setSelectedPicks={setGivePicks} /><TradeAssets label={`${target.name} sends`} team={target} selectedPlayers={receivePlayers} setSelectedPlayers={setReceivePlayers} selectedPicks={receivePicks} setSelectedPicks={setReceivePicks} /></div>}
+      {target && <div className="trade-cap-panel"><h4>Projected cap impact</h4>{givePlayers.length || receivePlayers.length ? <div className="table-wrap"><table><thead><tr><th>Season</th><th>Your space</th><th>Change</th><th>{target.name} space</th><th>Change</th></tr></thead><tbody>{tradeCapImpact.map(({ season, fromBefore, fromSpace, fromChange, toBefore, toSpace, toChange }) => <tr key={season}><td>{season}{season === league.season ? " · current" : ""}</td><td>{money(fromBefore)} → {money(fromSpace)}</td><td className={fromChange >= 0 ? "cap-space-positive" : "cap-space-negative"}>{capChangeText(fromChange)}</td><td>{money(toBefore)} → {money(toSpace)}</td><td className={toChange >= 0 ? "cap-space-positive" : "cap-space-negative"}>{capChangeText(toChange)}</td></tr>)}</tbody></table></div> : <p className="table-note">Draft picks do not affect salary cap. Select players to preview current and future cap space.</p>}<p className="table-note">Future estimates assume no other moves or contract changes. Dead money stays with its current team; only current-season cap is checked when finalized.</p></div>}
       <button className="primary" disabled={!target} onClick={submit}>Send trade proposal <ArrowLeftRight size={16} /></button><p className="table-note">Both teams must accept. The commissioner finalizes accepted trades, after checking roster, slot, and cap limits.</p></div> : <EmptyState title="No team linked" text="Ask the commissioner to add your email to a team." />}</section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TRADE ACTIVITY</p><h3>Open offers & trade history</h3></div><span className="count-pill">{trades.filter((trade) => trade.status === "pending").length} open</span></div>{trades.length ? <div className="trade-list">{[...trades].sort((a, b) => b.createdAt - a.createdAt).map((trade) => { const proposer = teams.find((team) => team.id === trade.proposerTeamId); const receiver = teams.find((team) => team.id === trade.targetTeamId); const myOffer = trade.proposerEmail === email; return <div className="trade-row" key={trade.id}><div><b>{proposer?.name ?? "Team"} <span>↔</span> {receiver?.name ?? "Team"}</b><small>{trade.givePlayerIds.length + trade.givePickIndexes.length} assets for {trade.receivePlayerIds.length + trade.receivePickIndexes.length} assets · {new Date(trade.createdAt).toLocaleDateString()}</small></div><span className={`trade-status ${trade.status}`}>{trade.status}</span>{trade.status === "pending" && !myOffer && (trade.targetEmail === email || commissioner) && <div className="row-actions"><button title="Accept trade" onClick={() => respond(trade, "accepted")}><Check size={15} /></button><button title="Decline trade" onClick={() => respond(trade, "declined")}><X size={15} /></button></div>}{trade.status === "accepted" && commissioner && <button className="primary small-button" onClick={() => finalize(trade)}>Finalize</button>}</div>; })}</div> : <EmptyState title="No trades yet" text="Trade offers will appear here." />}</section></div>;
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TRADE ACTIVITY</p><h3>Open offers & trade history</h3></div><span className="count-pill">{trades.filter((trade) => trade.status === "pending").length} open</span></div>{trades.length ? <div className="trade-list">{[...trades].sort((a, b) => b.createdAt - a.createdAt).map((trade) => {
+      const proposer = teams.find((team) => team.id === trade.proposerTeamId);
+      const receiver = teams.find((team) => team.id === trade.targetTeamId);
+      const available = tradeAvailable(trade, proposer, receiver);
+      return <details className="trade-offer" key={trade.id}><summary><span><b>{proposer?.name ?? "Unknown team"} ↔ {receiver?.name ?? "Unknown team"}</b><small>{trade.givePlayerIds.length + trade.givePickIndexes.length} assets for {trade.receivePlayerIds.length + trade.receivePickIndexes.length} assets · {new Date(trade.createdAt).toLocaleDateString()}</small></span><span className={`trade-status ${trade.status}`}>{trade.status}</span><ChevronDown size={16} /></summary>
+        <TradeOfferDetails trade={trade} teams={teams} league={league} proposer={proposer} receiver={receiver} available={available} />
+        <div className="trade-offer-actions">
+          {trade.status === "pending" && (trade.targetEmail === email || commissioner) && <><button className="primary small-button" disabled={!available} onClick={() => respond(trade, "accepted")}>Accept</button><button className="quiet-button" onClick={() => respond(trade, "declined")}>Decline</button></>}
+          {trade.status === "accepted" && commissioner && <button className="primary small-button" disabled={!available} onClick={() => finalize(trade)}>Finalize</button>}
+          {trade.proposerEmail === email && <button className="danger-outline" onClick={() => deleteOffer(trade)}>Delete offer</button>}
+        </div>
+      </details>;
+    })}</div> : <EmptyState title="No trades yet" text="Trade offers will appear here." />}</section></div>;
 }
 
-function TradeAssets({ label, team, selectedPlayers, setSelectedPlayers, selectedPicks, setSelectedPicks }: { label: string; team: Team; selectedPlayers: string[]; setSelectedPlayers: (value: string[]) => void; selectedPicks: number[]; setSelectedPicks: (value: number[]) => void }) {
+function TradeOfferDetails({ trade, teams, league, proposer, receiver, available }: { trade: Trade; teams: Team[]; league: League; proposer?: Team; receiver?: Team; available: boolean }) {
+  const side = (label: string, ids: string[], details: Trade["givePlayerDetails"], indexes: number[], picks: Trade["givePicks"]) => <div className="trade-offer-side"><h4>{label} sends</h4>
+    {!ids.length && !indexes.length && <span>No assets</span>}
+    {ids.map((id) => {
+      const saved = details?.find((player) => player.id === id);
+      const current = teams.flatMap((team) => team.players).find((player) => player.id === id);
+      const player = saved ?? current;
+      const contractChanged = !!saved && !!current && (saved.salary !== current.salary || saved.yearsRemaining !== current.yearsRemaining || saved.contractEndSeason !== current.contractEndSeason);
+      return <div key={id}><b>{player?.name ?? `Unavailable player (${id})`}</b>{player && <small>{player.position} · {money(player.salary)} / yr · {player.yearsRemaining} years left{saved ? " at offer" : " (current record)"}</small>}{contractChanged && current && <small>Current contract: {money(current.salary)} / yr · {current.yearsRemaining} years left · ends {current.contractEndSeason}</small>}</div>;
+    })}
+    {indexes.map((index, i) => {
+      const pick = picks?.[i];
+      return <div key={`${index}-${i}`}><b>{pick ? `${pick.season} Round ${pick.round}` : `Legacy pick at index ${index} (identity unavailable)`}</b>{pick && <small>Originally {teams.find((team) => team.id === pick.originalTeamId)?.name ?? pick.originalTeamId}</small>}</div>;
+    })}
+  </div>;
+  const projection = available && proposer && receiver && (trade.status === "pending" || trade.status === "accepted")
+    ? tradeCapProjection(league, proposer, receiver, trade.givePlayerIds, trade.receivePlayerIds) : [];
+  return <div className="trade-offer-details">
+    <div className="trade-columns">{side(proposer?.name ?? "Proposing team", trade.givePlayerIds, trade.givePlayerDetails, trade.givePickIndexes, trade.givePicks)}{side(receiver?.name ?? "Receiving team", trade.receivePlayerIds, trade.receivePlayerDetails, trade.receivePickIndexes, trade.receivePicks)}</div>
+    {!available && (trade.status === "pending" || trade.status === "accepted") && <p className="table-note">One or more assets are no longer available, or this older offer contains picks whose identity cannot be verified. Ask for a new offer.</p>}
+    {projection.length > 0 && <div className="trade-cap-panel"><h4>Projected cap impact</h4><div className="table-wrap"><table><thead><tr><th>Season</th><th>{proposer?.name} space</th><th>Change</th><th>{receiver?.name} space</th><th>Change</th></tr></thead><tbody>{projection.map(({ season, fromBefore, fromSpace, fromChange, toBefore, toSpace, toChange }) => <tr key={season}><td>{season}</td><td>{money(fromBefore)} → {money(fromSpace)}</td><td>{capChangeText(fromChange)}</td><td>{money(toBefore)} → {money(toSpace)}</td><td>{capChangeText(toChange)}</td></tr>)}</tbody></table></div><p className="table-note">Estimates use current rosters and contracts; draft picks do not affect the cap. Dead money stays with its current team.</p></div>}
+  </div>;
+}
+
+function TradeAssets({ label, team, selectedPlayers, setSelectedPlayers, selectedPicks, setSelectedPicks }: { label: string; team: Team; selectedPlayers: string[]; setSelectedPlayers: (value: string[]) => void; selectedPicks: DraftPick[]; setSelectedPicks: (value: DraftPick[]) => void }) {
   const [showPicks, setShowPicks] = useState(false);
   const picks = team.picks.map((pick, index) => ({ pick, index })).filter(({ pick }) => pick.ownerTeamId === team.id);
-  return <div className="asset-list"><h4>{label}</h4>{team.players.filter((player) => player.status !== "cut").map((player) => <label className="asset-option" key={player.id}><input type="checkbox" checked={selectedPlayers.includes(player.id)} onChange={() => setSelectedPlayers(selectedPlayers.includes(player.id) ? selectedPlayers.filter((id) => id !== player.id) : [...selectedPlayers, player.id])} /><span>{player.name}<small>{player.position} · {money(player.salary)} · {player.yearsRemaining}y</small></span></label>)}<button className="text-button" onClick={() => setShowPicks(!showPicks)}><Award size={14} /> {showPicks ? "Hide draft picks" : "Add draft picks"}</button>{showPicks && picks.map(({ pick, index }) => <label className="asset-option" key={`${pick.season}-${pick.round}-${index}`}><input type="checkbox" checked={selectedPicks.includes(index)} onChange={() => setSelectedPicks(selectedPicks.includes(index) ? selectedPicks.filter((value) => value !== index) : [...selectedPicks, index])} /><span>{pick.season} Round {pick.round}<small>Originally {pick.originalTeamId}</small></span></label>)}</div>;
+  return <div className="asset-list"><h4>{label}</h4>{team.players.filter((player) => player.status !== "cut").map((player) => <label className="asset-option" key={player.id}><input type="checkbox" checked={selectedPlayers.includes(player.id)} onChange={() => setSelectedPlayers(selectedPlayers.includes(player.id) ? selectedPlayers.filter((id) => id !== player.id) : [...selectedPlayers, player.id])} /><span>{player.name}<small>{player.position} · {money(player.salary)} · {player.yearsRemaining}y</small></span></label>)}<button className="text-button" onClick={() => setShowPicks(!showPicks)}><Award size={14} /> {showPicks ? "Hide draft picks" : "Add draft picks"}</button>{showPicks && picks.map(({ pick, index }) => <label className="asset-option" key={`${pick.season}-${pick.round}-${index}`}><input type="checkbox" checked={selectedPicks.some((item) => samePick(item, pick))} onChange={() => setSelectedPicks(selectedPicks.some((item) => samePick(item, pick)) ? selectedPicks.filter((item) => !samePick(item, pick)) : [...selectedPicks, pick])} /><span>{pick.season} Round {pick.round}<small>Originally {pick.originalTeamId}</small></span></label>)}</div>;
 }
 
 function Commissioner({ league, teams, user, isCommissioner, visible, run, setNotice, setError }: { league: League; teams: Team[]; user: User; isCommissioner: boolean; visible: boolean; run: (action: () => Promise<void>, success?: string) => Promise<void>; setNotice: (notice: string) => void; setError: Dispatch<SetStateAction<string>> }) {
@@ -2130,10 +2188,11 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       setError("Wait for the player pool refresh to finish before advancing the season.");
       return;
     }
-    if (!window.confirm(`Advance to season ${league.season + 1}? Expired contracts will leave rosters and enter the player pool so their former teams can assign matching rights.`)) return;
+    if (!window.confirm(`Advance to season ${league.season + 1}? Expired contracts will leave rosters, and trade offers except those awaiting finalization will be deleted.`)) return;
     void run(async () => {
       const expired: PoolPlayer[] = [];
       const nextSeason = league.season + 1;
+      const advanceStartedAt = Date.now();
       for (const team of teams) {
         const staying: Player[] = [];
         const taggedForNextSeason: string[] = [];
@@ -2175,6 +2234,17 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       }
       for (const player of expired) {
         await setDoc(doc(database, "leagues", league.id, "pool", player.id), player, { merge: true });
+      }
+      try {
+        const tradeSnapshots = await getDocs(collection(database, "leagues", league.id, "trades"));
+        for (const tradeSnapshot of tradeSnapshots.docs) {
+          await runTransaction(database, async (transaction) => {
+            const current = await transaction.get(tradeSnapshot.ref);
+            if (current.exists() && shouldRemoveTrade(current.data() as Trade, league.season, advanceStartedAt)) transaction.delete(tradeSnapshot.ref);
+          });
+        }
+      } catch (cause) {
+        throw new Error(`The season advanced, but trade cleanup failed: ${errorText(cause)}`);
       }
     }, "League advanced to the next season.");
   };

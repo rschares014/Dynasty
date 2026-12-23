@@ -138,7 +138,8 @@ service cloud.firestore {
            resource.data.status == 'pending' &&
            request.resource.data.status in ['accepted', 'declined'] &&
            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
-        allow delete: if commissioner(leagueId);
+        allow delete: if commissioner(leagueId) ||
+          (member(leagueId) && resource.data.proposerEmail == request.auth.token.email);
       }
 
       match /watchlists/{email} {

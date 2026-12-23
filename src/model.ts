@@ -157,9 +157,16 @@ export interface Trade {
   receivePlayerIds: string[];
   givePickIndexes: number[];
   receivePickIndexes: number[];
+  givePlayerDetails?: TradePlayer[];
+  receivePlayerDetails?: TradePlayer[];
+  givePicks?: DraftPick[];
+  receivePicks?: DraftPick[];
+  season?: number;
   status: "pending" | "accepted" | "declined" | "completed";
   createdAt: number;
 }
+
+export type TradePlayer = Pick<Player, "id" | "name" | "position" | "salary" | "yearsRemaining" | "contractEndSeason">;
 
 export const capUsed = (team: Team, season: number) =>
   team.players
