@@ -67,6 +67,9 @@ export interface League {
   commissionerUid: string;
   season: number;
   seasonStarted: boolean;
+  waiversLocked?: boolean;
+  seasonAdvancing?: boolean;
+  draftResetting?: boolean;
   salaryCap: number;
   rosterLimit: number;
   irLimit: number;
@@ -137,6 +140,7 @@ export interface DraftAward {
 
 export interface DraftState {
   freeAgentOpen: boolean;
+  freeAgentComplete?: boolean;
   rookieOpen: boolean;
   rookieComplete?: boolean;
   round: number;
@@ -175,6 +179,12 @@ export const capUsed = (team: Team, season: number) =>
   team.deadContracts
     .filter((contract) => contract.endSeason >= season)
     .reduce((sum, contract) => sum + contract.salary, 0);
+
+export const capLeaderboard = (teams: Team[], season: number, salaryCap: number) =>
+  teams.map((team) => {
+    const used = capUsed(team, season);
+    return { team, used, space: salaryCap - used };
+  }).sort((a, b) => b.space - a.space || a.team.name.localeCompare(b.team.name));
 
 export const activeRosterCount = (team: Team) =>
   team.players.filter((player) => player.status === "active").length;

@@ -23,3 +23,18 @@ export const contractPlayers = (
       return primary || a.player.name.localeCompare(b.player.name) || a.team.name.localeCompare(b.team.name);
     });
 };
+
+export const contractsCsv = (teams: Team[], season: number, targets: Record<string, boolean>) => {
+  const rows: (string | number)[][] = [
+    ["Player", "Position", "NFL team", "Rostered by", "Status", "Salary per year", "Years left", "Ends after", "Remaining value", "Trade target", "Trade block"],
+    ...contractPlayers(teams, season, "", "All", false, targets, "position").map(({ team, player }) => [
+      player.name, player.position, player.nflTeam, team.name, player.status === "active" ? "Active" : player.status,
+      player.salary, player.yearsRemaining, player.contractEndSeason, player.salary * player.yearsRemaining,
+      targets[player.id] ? "Yes" : "No", player.onTradeBlock ? "Yes" : "No",
+    ]),
+  ];
+  return rows.map((row) => row.map((value) => {
+    const text = typeof value === "string" && /^[\s\u0000-\u001f]*[=+\-@]/.test(value) ? `'${value}` : String(value);
+    return `"${text.replace(/"/g, '""')}"`;
+  }).join(",")).join("\r\n") + "\r\n";
+};

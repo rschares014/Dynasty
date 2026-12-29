@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { advanceRookiePick, auctionAward, closeAuction } from "./auction.ts";
+import { advanceRookiePick, auctionAward, canCompleteFreeAgentDraft, closeAuction } from "./auction.ts";
 
 const player = { id: "p", name: "Player", rookie: true };
 const nomination = {
@@ -45,4 +45,14 @@ test("awarding picks advances turns, rounds and completes round three", () => {
   assert.deepEqual(advanceRookiePick({ round: 1, pickOrder: ["a", "b"], currentPickIndex: 0 }, teams, league), { currentPickIndex: 1 });
   assert.deepEqual(advanceRookiePick({ round: 1, pickOrder: ["a", "b"], currentPickIndex: 1 }, teams, league), { round: 2, pickOrder: ["b", "b"], currentPickIndex: 0 });
   assert.deepEqual(advanceRookiePick({ round: 3, pickOrder: ["a"], currentPickIndex: 0 }, teams, league), { currentPickIndex: 1, rookieComplete: true, rookieOpen: false, freeAgentOpen: false });
+});
+
+test("free-agent draft can complete only after rookie completion with both drafts and auctions closed", () => {
+  const ready = { rookieComplete: true, rookieOpen: false, freeAgentOpen: false, auction: null };
+  assert.equal(canCompleteFreeAgentDraft(ready), true);
+  assert.equal(canCompleteFreeAgentDraft({ ...ready, rookieComplete: false }), false);
+  assert.equal(canCompleteFreeAgentDraft({ ...ready, rookieOpen: true }), false);
+  assert.equal(canCompleteFreeAgentDraft({ ...ready, freeAgentOpen: true }), false);
+  assert.equal(canCompleteFreeAgentDraft({ ...ready, auction: nomination }), false);
+  assert.equal(canCompleteFreeAgentDraft({ ...ready, freeAgentComplete: true }), false);
 });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { contractPlayers } from "./contracts.ts";
+import { contractPlayers, contractsCsv } from "./contracts.ts";
 
 const teams = [
   { id: "a", name: "Ravens", players: [
@@ -28,4 +28,24 @@ test("filters and sorts contracts and marked targets", () => {
   assert.deepEqual(get({ sort: "name" }).map(({ player }) => player.id), ["db", "lamar", "wr"]);
   assert.deepEqual(get({ sort: "salary" }).map(({ player }) => player.id), ["lamar", "wr", "db"]);
   assert.deepEqual(get({ sort: "years" }).map(({ player }) => player.id), ["lamar", "db", "wr"]);
+});
+
+test("exports all current contracts sorted by position with values and target flags", () => {
+  const csv = contractsCsv(teams, 2026, { db: true });
+  const lines = csv.trimEnd().split("\r\n");
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /"Player","Position","NFL team"/);
+  assert.equal(lines[1], '"Lamar Jackson","QB","BAL","Ravens","Active","50","3","2028","150","No","No"');
+  assert.match(lines[2], /^"Wide Receiver","WR"/);
+  assert.match(lines[3], /^"Defensive Back","DB".*"Yes","No"$/);
+});
+
+test("escapes CSV fields and prevents spreadsheet formula execution", () => {
+  const special = [{ id: "x", name: '+Team, "One"', players: [
+    { ...teams[0].players[0], name: "=HYPERLINK(\"url\")\nName", salary: -1 },
+  ] }];
+  const csv = contractsCsv(special, 2026, {});
+  assert.ok(csv.includes(`"'=HYPERLINK(""url"")\nName"`));
+  assert.ok(csv.includes(`"'+Team, ""One"""`));
+  assert.ok(csv.includes('"-1"'));
 });

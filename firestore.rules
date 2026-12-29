@@ -76,6 +76,25 @@ service cloud.firestore {
         getAfter(teamPath).data.players.size() == get(teamPath).data.players.size() + 1;
     }
 
+    function auctionPoolRemoval(leagueId, playerId) {
+      let draftPath = /databases/$(database)/documents/leagues/$(leagueId)/draft/current;
+      let draft = get(draftPath).data;
+      let nextDraft = getAfter(draftPath).data;
+      let auction = draft.get('auction', null);
+      let winner = auction.get('matchDecision', '') == 'matched'
+        ? auction.get('matchingTeamId', '')
+        : auction.topBid.teamId;
+      let teamPath = /databases/$(database)/documents/leagues/$(leagueId)/teams/$(winner);
+      let oldAwards = draft.get('awardedPlayers', []);
+      let awards = nextDraft.get('awardedPlayers', []);
+      return auction is map && auction.status == 'matching' && auction.player.id == playerId &&
+        nextDraft.get('auction', null) == null &&
+        awards.size() == oldAwards.size() + 1 && awards.hasAll(oldAwards) &&
+        awards[awards.size() - 1].player.id == playerId &&
+        awards[awards.size() - 1].teamId == winner &&
+        getAfter(teamPath).data.players.size() == get(teamPath).data.players.size() + 1;
+    }
+
     match /leagues/{leagueId} {
       allow create: if signedIn() && request.resource.data.commissionerUid == request.auth.uid;
       allow get: if signedIn();
@@ -112,7 +131,10 @@ service cloud.firestore {
              !('matchTeamId' in request.resource.data) ||
              request.resource.data.matchTeamId in ['', resource.data.get('tagEligibleTeamId', resource.data.get('matchTeamId', ''))]
            ));
-        allow delete: if member(leagueId);
+        allow delete: if commissioner(leagueId) ||
+          (member(leagueId) &&
+            (!get(/databases/$(database)/documents/leagues/$(leagueId)).data.get('waiversLocked', false) ||
+              auctionPoolRemoval(leagueId, playerId)));
       }
 
       match /draft/{draftId} {

@@ -1,6 +1,9 @@
 import type { Auction, DraftState, League, Team } from "./model.ts";
 import { rookieDraftPicks } from "./draftBoard.ts";
 
+export const canCompleteFreeAgentDraft = (draft: DraftState) =>
+  !!draft.rookieComplete && !draft.rookieOpen && !draft.freeAgentOpen && !draft.auction && !draft.freeAgentComplete;
+
 export const closeAuction = (auction: Auction, matchMinutes: number, now: number): Auction => {
   const topBid = auction.bids.length ? auction.topBid : { ...auction.topBid, amount: 1, years: 1 };
   const rightHolder = auction.matchTeamId || auction.rookiePickOwnerId;

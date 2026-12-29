@@ -89,6 +89,8 @@ code { color: var(--green); font-family: var(--mono); font-size: .88em; }
 .quiet-button, .text-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 10px; border: 1px solid #354439; border-radius: 6px; color: #bac6bb; background: #1a251d; font-size: 10px; white-space: nowrap; }
 .quiet-button:hover, .text-button:hover { border-color: #70816e; color: #e7eee7; }
 .leader-list { display: flex; flex-direction: column; }
+.cap-leader-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 7px; }
+.cap-leader-actions select { padding: 7px 8px; font-size: 10px; }
 .leader-row { display: grid; grid-template-columns: 31px minmax(110px, 1fr) minmax(70px, .8fr) auto; align-items: center; gap: 13px; min-height: 54px; border-top: 1px solid #27352a; }
 .leader-rank { color: #819082; font: 11px var(--mono); }
 .leader-team b, .leader-team span { display: block; }
@@ -124,16 +126,18 @@ code { color: var(--green); font-family: var(--mono); font-size: .88em; }
 .roster-layout > .panel { min-width: 0; }
 .roster-active { grid-row: 1 / 4; }
 .roster-dead .dead-row { flex-wrap: wrap; }
-.roster-section:not(.roster-active) table { white-space: normal; }
-.roster-section:not(.roster-active) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.roster-section:not(.roster-active) tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; padding: 10px 0; border-bottom: 1px solid #26342a; }
-.roster-section:not(.roster-active) tbody tr:last-child { border-bottom: 0; }
-.roster-section:not(.roster-active) td { padding: 0; border: 0; }
-.roster-section:not(.roster-active) td:first-child { width: 100%; }
-.roster-section:not(.roster-active) .player-cell { flex-wrap: wrap; }
-.roster-section:not(.roster-active) td:nth-child(5)::before { content: "Salary: "; color: var(--muted); }
-.roster-section:not(.roster-active) td:nth-child(6)::before { content: "Years: "; color: var(--muted); }
-.roster-section:not(.roster-active) td:nth-child(7)::before { content: "Through: "; color: var(--muted); }
+.roster-section .table-wrap { overflow: visible; }
+.roster-section table, .roster-section tbody { display: block; width: 100%; white-space: normal; }
+.roster-section thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.roster-section tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; padding: 10px 0; border-bottom: 1px solid #26342a; }
+.roster-section tbody tr:last-child { border-bottom: 0; }
+.roster-section td { max-width: 100%; padding: 0; border: 0; overflow-wrap: anywhere; }
+.roster-section td:first-child { width: 100%; }
+.roster-section .player-cell { flex-wrap: wrap; }
+.roster-section .row-actions { flex-wrap: wrap; }
+.roster-section td:nth-child(5)::before { content: "Salary: "; color: var(--muted); }
+.roster-section td:nth-child(6)::before { content: "Years: "; color: var(--muted); }
+.roster-section td:nth-child(7)::before { content: "Through: "; color: var(--muted); }
 .cap-space-positive { color: #b9e798; }
 .cap-space-negative { color: #f0a29b; }
 .cap-meter { width: 110px; height: 5px; overflow: hidden; border-radius: 3px; background: #2b392e; }
@@ -192,6 +196,7 @@ td select { max-width: 85px; padding: 5px 7px; border-radius: 5px; font-size: 10
 .market-controls { display: flex; gap: 9px; margin-bottom: 14px; }
 .market-controls select { min-width: 110px; padding: 9px 10px; font-size: 10px; }
 .contracts-controls { flex-wrap: wrap; align-items: center; }
+.contracts-heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .contracts-controls .searchbox { min-width: 220px; }
 .searchbox { display: flex; flex: 1; align-items: center; gap: 8px; padding-left: 10px; border: 1px solid #354339; border-radius: 7px; color: #849186; background: #111a14; }
 .searchbox input { width: 100%; padding-left: 0; border: 0; box-shadow: none; background: transparent; font-size: 11px; }
