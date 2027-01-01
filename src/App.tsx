@@ -27,6 +27,8 @@ import type { ContractSort } from "./contracts";
 import { samePick, shouldRemoveTrade, tradeAssetsAvailable, tradeAvailable, tradeCapProjection, tradePlayerDetails } from "./tradeDetails";
 import { findSleeperMatches, normalizePlayerName, normalizeTeamName, parseContractCsv } from "./csvImport";
 import type { ContractCsvRow, SleeperMatchRecord } from "./csvImport";
+import { canSyncCurrentDraft, currentSleeperDraft, sleeperCurrentPicks } from "./sleeperDraft";
+import type { SleeperDraft } from "./sleeperDraft";
 
 type Tab = "overview" | "team" | "contracts" | "draft" | "market" | "trades" | "commissioner";
 type Member = { role: "owner" | "commissioner"; email: string };
@@ -2146,6 +2148,69 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       return true;
     } finally { setDraftSyncing(false); }
   };
+  const syncCurrentDraft = () => {
+    if (!window.confirm(`Replace all ${league.season} rookie picks and their order with the current Sleeper draft? In-app pick trades for this season will be overwritten. This is only allowed before the rookie draft starts.`)) return;
+    void run(async () => {
+      const activeSleeperId = sleeperId.trim();
+      if (!activeSleeperId || activeSleeperId !== league.sleeperLeagueId) throw new Error("Save the Sleeper league ID in settings before syncing the current draft.");
+      if (!teams.length) throw new Error("Add teams before syncing the current draft.");
+      setDraftSyncing(true);
+      try {
+        const [usersResponse, rostersResponse, draftsResponse] = await Promise.all([
+          fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/users`),
+          fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/rosters`),
+          fetch(`https://api.sleeper.app/v1/league/${activeSleeperId}/drafts`),
+        ]);
+        const failed = [usersResponse, rostersResponse, draftsResponse].find((response) => !response.ok);
+        if (failed) throw new Error(`Sleeper draft request failed (${failed.status}).`);
+        const [users, rosters, drafts] = await Promise.all([
+          usersResponse.json() as Promise<SleeperLeagueUser[]>,
+          rostersResponse.json() as Promise<SleeperLeagueRoster[]>,
+          draftsResponse.json() as Promise<SleeperDraft[]>,
+        ]);
+        const sleeperDraft = currentSleeperDraft(drafts, league.season);
+        const tradesResponse = await fetch(`https://api.sleeper.app/v1/draft/${encodeURIComponent(sleeperDraft.draft_id)}/traded_picks`);
+        if (!tradesResponse.ok) throw new Error(`Sleeper draft traded picks request failed (${tradesResponse.status}).`);
+        const trades = await tradesResponse.json() as SleeperTradedPick[];
+        await runTransaction(database, async (transaction) => {
+          const leagueRef = doc(database, "leagues", league.id);
+          const draftRef = doc(database, "leagues", league.id, "draft", "current");
+          const teamRefs = teams.map((team) => doc(database, "leagues", league.id, "teams", team.id));
+          const [leagueSnapshot, draftSnapshot, ...teamSnapshots] = await Promise.all([
+            transaction.get(leagueRef), transaction.get(draftRef), ...teamRefs.map((ref) => transaction.get(ref)),
+          ]);
+          if (!leagueSnapshot.exists() || leagueSnapshot.data().season !== league.season || leagueSnapshot.data().sleeperLeagueId !== activeSleeperId || leagueSnapshot.data().seasonAdvancing || leagueSnapshot.data().draftResetting) {
+            throw new Error("League settings changed or a season transition is in progress. Refresh and retry.");
+          }
+          const currentDraft = draftSnapshot.exists() ? draftSnapshot.data() as DraftState : emptyDraft;
+          if (!canSyncCurrentDraft(currentDraft)) {
+            throw new Error("The current rookie draft has already started. Its order and picks cannot be replaced.");
+          }
+          if (teamSnapshots.some((snapshot) => !snapshot.exists())) throw new Error("A team was removed. Refresh and retry.");
+          const liveTeams = teamSnapshots.map((snapshot) => ({ ...snapshot.data(), id: snapshot.id } as Team));
+          const teamByUser = new Map<string, string>();
+          for (const team of liveTeams) {
+            const match = findSleeperUser(users, team);
+            if (!match || teamByUser.has(match.user_id)) throw new Error(`Link a unique Sleeper user to ${team.name} before syncing the draft.`);
+            teamByUser.set(match.user_id, team.id);
+          }
+          const teamByRoster = new Map<number, string>();
+          for (const roster of rosters) {
+            const teamId = teamByUser.get(roster.owner_id);
+            if (!teamId || teamByRoster.has(roster.roster_id)) throw new Error("Sleeper rosters could not be matched uniquely to league teams.");
+            teamByRoster.set(roster.roster_id, teamId);
+          }
+          if (teamByRoster.size !== liveTeams.length || new Set(teamByRoster.values()).size !== liveTeams.length) throw new Error("Sleeper rosters do not match the league teams.");
+          const { order, picks, orderType } = sleeperCurrentPicks(sleeperDraft, teamByRoster, teamByUser, trades, league.season);
+          const nextTeams = liveTeams.map((team) => ({ ...team, picks: [...team.picks.filter((pick) => pick.season !== league.season), ...(picks.get(team.id) ?? [])] }));
+          const nextLeague = { ...league, sleeperDraftOrder: order, sleeperDraftOrderType: orderType };
+          nextTeams.forEach((team, index) => transaction.update(teamRefs[index], { picks: team.picks }));
+          transaction.update(leagueRef, { sleeperDraftOrder: order, sleeperDraftOrderType: orderType });
+          transaction.set(draftRef, { ...currentDraft, pickOrder: rookieDraftOrder(nextTeams, league.season, 1, nextLeague), lastActorEmail: emailKey(user.email ?? "") });
+        });
+      } finally { setDraftSyncing(false); }
+    }, "Current rookie draft order and picks synced from Sleeper.");
+  };
   syncRostersRef.current = syncRosters;
   syncDraftPicksRef.current = syncDraftPicks;
   useEffect(() => {
@@ -2409,7 +2474,7 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
         </>}
       </div>}
     </section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked once per day at midnight while this commissioner account is open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Refreshing the player pool loads the league season’s ADP and regular-season projections; search rank is used if ADP is unavailable.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SLEEPER INTEGRATION</p><h3>Sync your league data</h3></div><RefreshCw size={19} className="muted-icon" /></div><p className="panel-description">Use the Sleeper league ID from your league URL. Add each manager’s Sleeper username, display name, or user ID above before syncing rosters or draft picks. Roster and traded-pick changes are checked once per day at midnight while this commissioner account is open in a visible browser tab. Future rookie picks for seasons {league.season + 1} and {league.season + 2} include Sleeper trades. Sync the current draft manually before it starts; this replaces current-season picks with Sleeper’s order and trades. New players start at $1; completed waiver bids set the contract salary (minimum $1). Refreshing the player pool loads the league season’s ADP and regular-season projections; search rank is used if ADP is unavailable.</p>{autoSyncLastCheckedAt !== null && <p className="table-note" aria-live="polite">Last Sleeper check: {new Date(autoSyncLastCheckedAt).toLocaleTimeString()}.</p>}<div className="settings-actions"><button className="primary" disabled={syncing || !sleeperId} onClick={() => void run(refreshPool, "Player pool refreshed.")}>{syncing ? "Refreshing…" : "Refresh player pool"}</button><button className="quiet-button" disabled={busy || !sleeperId} onClick={() => void run(syncRosters, "Sleeper rosters synced.")}>{busy ? "Syncing…" : "Sync rosters from Sleeper"}</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={syncCurrentDraft}>Sync current rookie draft</button><button className="quiet-button" disabled={draftSyncing || !sleeperId} onClick={() => void run(async () => { await syncDraftPicks(); }, "Future rookie picks synced from Sleeper.")}>{draftSyncing ? "Syncing picks…" : "Sync future rookie picks"}</button><button className="danger-outline" onClick={clearRosters}>Clear all rosters</button></div></section>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">SEASON OPERATIONS</p><h3>Advance league season</h3></div><CalendarDays size={19} className="muted-icon" /></div><p className="panel-description">Advance contracts by one season, release expired players, carry remaining deals forward, clear expired dead money, and reset the draft room. Only tagged, tag-eligible expirations are retained in the player pool with matching rights.</p><button className="danger-outline" onClick={advanceSeason}>Advance to season {league.season + 1}</button></section>
   </div>;
 }
