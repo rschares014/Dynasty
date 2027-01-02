@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rookieDraftBoard, rookieDraftPicks } from "./draftBoard.ts";
+import { pickOrderAfterChange, rookieDraftBoard, rookieDraftPicks } from "./draftBoard.ts";
 
 const teams = [
   { id: "a", name: "A", maxPF: 1, isPlayoffTeam: false, picks: [
@@ -50,6 +50,26 @@ test("season and draft order changes refresh the board without carrying awards",
 test("current round uses its saved nomination order", () => {
   const board = rookieDraftBoard(teams, league, { round: 1, currentPickIndex: 0, pickOrder: ["b", "a"] });
   assert.equal(board[0][0].ownerTeamId, "b");
+});
+
+test("moving an unused pick updates the saved turn order", () => {
+  const moved = teams.map((team) => team.id !== "b" ? team : {
+    ...team, picks: team.picks.map((pick) => ({ ...pick, ownerTeamId: "b" })),
+  });
+  const open = { round: 1, currentPickIndex: 0, pickOrder: ["a", "a"] };
+  assert.deepEqual(pickOrderAfterChange(teams, moved, league, open), ["a", "b"]);
+  assert.deepEqual(pickOrderAfterChange(teams, moved, league, { ...open, currentPickIndex: 1 }), ["a", "b"]);
+  assert.equal(pickOrderAfterChange(teams, moved, league, { round: 1 }), null);
+});
+
+test("used and on-the-block picks cannot be moved", () => {
+  const moved = teams.map((team) => team.id !== "b" ? team : {
+    ...team, picks: team.picks.map((pick) => ({ ...pick, ownerTeamId: "b" })),
+  });
+  const open = { round: 1, currentPickIndex: 1, pickOrder: ["a", "a"] };
+  for (const change of [{ currentPickIndex: 2 }, { auction: { kind: "rookie" } }, { round: 2 }, { rookieComplete: true }]) {
+    assert.throws(() => pickOrderAfterChange(teams, moved, league, { ...open, ...change }), /already been used/);
+  }
 });
 
 test("board retains picks beyond ten teams", () => {

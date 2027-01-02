@@ -20,7 +20,7 @@ import {
   activeRosterCount, capLeaderboard, capUsed, hasRoomForPlayer,
 } from "./model";
 import type { DraftPick, DraftState, League, Player, PlayerStatus, PoolPlayer, Team, Trade } from "./model";
-import { fallbackRookieDraftOrder, rookieDraftBoard, rookieDraftPicks } from "./draftBoard";
+import { fallbackRookieDraftOrder, pickOrderAfterChange, rookieDraftBoard, rookieDraftPicks } from "./draftBoard";
 import { advanceRookiePick, auctionAward, canCompleteFreeAgentDraft, closeAuction } from "./auction";
 import { contractPlayers, contractsCsv, rosterPositionOrder } from "./contracts";
 import type { ContractSort } from "./contracts";
@@ -2383,11 +2383,30 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
       }
     }, "League advanced to the next season.");
   };
-  const assignPicks = (team: Team) => void run(async () => {
-    const picks = Array.from({ length: 3 }, (_, index): DraftPick => ({ season: league.season, round: index + 1, originalTeamId: team.id, ownerTeamId: team.id }));
-    const missing = picks.filter((pick) => !teams.some((owner) => owner.picks.some((current) => current.originalTeamId === pick.originalTeamId && current.season === pick.season && current.round === pick.round)));
-    await updateDoc(doc(database, "leagues", league.id, "teams", team.id), { picks: [...team.picks, ...missing] });
-  }, "Three rookie draft picks assigned.");
+  const savePickChange = (change: (liveTeams: Team[]) => Team[]) => runTransaction(database, async (transaction) => {
+    const draftRef = doc(database, "leagues", league.id, "draft", "current");
+    const teamRefs = teams.map((team) => doc(database, "leagues", league.id, "teams", team.id));
+    const [draftSnapshot, ...teamSnapshots] = await Promise.all([transaction.get(draftRef), ...teamRefs.map((ref) => transaction.get(ref))]);
+    if (teamSnapshots.some((snapshot) => !snapshot.exists())) throw new Error("Team data changed. Refresh and retry.");
+    const before = teamSnapshots.map((snapshot) => ({ ...snapshot.data(), id: snapshot.id } as Team));
+    const after = change(before);
+    const currentDraft = draftSnapshot.exists() ? draftSnapshot.data() as DraftState : emptyDraft;
+    const pickOrder = pickOrderAfterChange(before, after, league, currentDraft);
+    after.forEach((team, index) => {
+      if (team !== before[index]) transaction.update(teamRefs[index], { picks: team.picks });
+    });
+    if (pickOrder) transaction.update(draftRef, { pickOrder, lastActorEmail: emailKey(user.email ?? "") });
+  });
+  const assignPicks = (targets: Team[]) => void run(async () => {
+    const targetIds = new Set(targets.map((team) => team.id));
+    await savePickChange((liveTeams) => liveTeams.map((team) => {
+      if (!targetIds.has(team.id)) return team;
+      const missing = Array.from({ length: 3 }, (_, index): DraftPick => ({ season: league.season, round: index + 1, originalTeamId: team.id, ownerTeamId: team.id }))
+        .filter((pick) => !liveTeams.some((owner) => owner.picks.some((current) =>
+          current.season === pick.season && current.round === pick.round && current.originalTeamId === pick.originalTeamId)));
+      return missing.length ? { ...team, picks: [...team.picks, ...missing] } : team;
+    }));
+  }, "Rookie draft picks assigned.");
   const renameTeam = (team: Team) => {
     const name = window.prompt("New team name", team.name)?.trim();
     if (name && name !== team.name) updateTeam(team, { name });
@@ -2397,27 +2416,26 @@ function Commissioner({ league, teams, user, isCommissioner, visible, run, setNo
     const nextOwner = teams.find((team) => team.id === ownerId);
     if (!currentOwner || !nextOwner) throw new Error("Pick owner could not be found.");
     if (currentOwner.id === nextOwner.id) return;
-    await runTransaction(database, async (transaction) => {
-      const currentRef = doc(database, "leagues", league.id, "teams", currentOwner.id);
-      const nextRef = doc(database, "leagues", league.id, "teams", nextOwner.id);
-      const [currentSnap, nextSnap] = await Promise.all([transaction.get(currentRef), transaction.get(nextRef)]);
-      if (!currentSnap.exists() || !nextSnap.exists()) throw new Error("Team data changed. Refresh and retry.");
-      const currentTeam = { id: currentSnap.id, ...currentSnap.data() } as Team;
-      const nextTeam = { id: nextSnap.id, ...nextSnap.data() } as Team;
+    await savePickChange((liveTeams) => {
       const pickKey = (item: DraftPick) => `${item.season}:${item.round}:${item.originalTeamId}`;
-      const moving = currentTeam.picks.find((item) => pickKey(item) === pickKey(pick) && item.ownerTeamId === currentTeam.id);
+      const moving = liveTeams.find((team) => team.id === currentOwner.id)?.picks
+        .find((item) => pickKey(item) === pickKey(pick) && item.ownerTeamId === currentOwner.id);
       if (!moving) throw new Error("That pick is no longer owned by this team.");
-      transaction.update(currentRef, { picks: currentTeam.picks.filter((item) => pickKey(item) !== pickKey(pick)) });
-      transaction.update(nextRef, { picks: [...nextTeam.picks.filter((item) => pickKey(item) !== pickKey(pick)), { ...moving, ownerTeamId: nextTeam.id }] });
+      return liveTeams.map((team) => {
+        if (team.id !== currentOwner.id && team.id !== nextOwner.id) return team;
+        const picks = team.picks.filter((item) => pickKey(item) !== pickKey(pick));
+        return { ...team, picks: team.id === nextOwner.id ? [...picks, { ...moving, ownerTeamId: team.id }] : picks };
+      });
     });
   }, "Draft pick ownership updated.");
   if (!visible) return null;
   return <div className="view-stack"><div className="commissioner-banner"><div className="metric-icon gold"><Crown /></div><div><p className="eyebrow">LEAGUE ADMINISTRATION</p><h2>Commissioner console</h2><p>League-wide controls, integrations, and season operations.</p></div></div>
     <section className="panel"><div className="panel-heading"><div><p className="eyebrow">LEAGUE CONFIGURATION</p><h3>Rules & schedule</h3></div><Settings size={19} className="muted-icon" /></div><form onSubmit={saveSettings}><div className="settings-grid"><label>League name<input name="name" defaultValue={league.name} required /></label><label>Season<input name="season" type="number" defaultValue={league.season} required /></label><label>Salary cap ($)<input name="salaryCap" type="number" defaultValue={league.salaryCap} required /></label><label>Active roster limit<input name="rosterLimit" type="number" defaultValue={league.rosterLimit} required /></label><label>IR spots<input name="irLimit" type="number" defaultValue={league.irLimit} required /></label><label>Taxi spots<input name="taxiLimit" type="number" defaultValue={league.taxiLimit} required /></label><label>Bid increment ($)<input name="bidIncrement" type="number" min="1" defaultValue={league.bidIncrement} required /></label><label>Match window (minutes)<input name="matchMinutes" type="number" min="1" defaultValue={league.matchMinutes ?? 5} required /></label><label>Contract lock deadline<input name="contractLockAt" type="datetime-local" defaultValue={league.contractLockAt} /></label><label>Rookie draft<input name="rookieDraftAt" type="datetime-local" defaultValue={league.rookieDraftAt} /></label><label>Free agent draft<input name="freeAgentDraftAt" type="datetime-local" defaultValue={league.freeAgentDraftAt} /></label><label>Sleeper league ID<input value={sleeperId} onChange={(e) => setSleeperId(e.target.value)} /></label></div><div className="settings-actions"><button className="primary">Save league settings</button><button type="button" className={league.seasonStarted ? "danger-outline" : "quiet-button"} onClick={lockSeason}>{league.seasonStarted ? "Contracts locked" : "Lock contracts for season"}</button></div></form></section>
-    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TEAM ROSTER</p><h3>Teams & managers</h3></div><span className="count-pill">{teams.length} teams</span></div><div className="inline-form team-add-form"><input value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="Team name" /><input value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} type="email" placeholder="Manager email" /><input value={sleeperUsername} onChange={(e) => setSleeperUsername(e.target.value)} placeholder="Sleeper username, display name, or user ID (optional)" /><button className="primary" onClick={addTeam}><Plus size={15} /> Add team</button></div><div className="team-admin-list">{teams.map((team) => <div className="team-admin-row" key={team.id}><div className="team-admin-id"><div className="avatar">{team.name.slice(0, 1)}</div><span><b>{team.name}</b><small>{team.ownerEmail}</small></span></div><input aria-label="Sleeper username, display name, or user ID" placeholder="Sleeper username, display name, or user ID" defaultValue={team.sleeperUsername ?? ""} onBlur={(e) => e.target.value !== (team.sleeperUsername ?? "") && updateTeam(team, { sleeperUsername: e.target.value, sleeperUserId: "" })} /><label className="max-pf">Max PF<input type="number" min="0" defaultValue={team.maxPF || ""} onBlur={(e) => Number(e.target.value) !== team.maxPF && updateTeam(team, { maxPF: Number(e.target.value) })} /></label><label className="check-label"><input type="checkbox" checked={team.isPlayoffTeam} onChange={(e) => updateTeam(team, { isPlayoffTeam: e.target.checked })} /> Playoff team</label><button className="quiet-button" onClick={() => renameTeam(team)}>Rename</button><button className="quiet-button" onClick={() => setSelectedRosterId(selectedRosterId === team.id ? "" : team.id)}>{selectedRosterId === team.id ? "Close roster" : "Manage roster"}</button><button className="quiet-button" onClick={() => assignPicks(team)}>Assign picks</button><button className="icon-danger" aria-label="Remove team" onClick={() => removeTeam(team)}><Trash2 size={15} /></button></div>)}</div></section>
+    <section className="panel"><div className="panel-heading"><div><p className="eyebrow">TEAM ROSTER</p><h3>Teams & managers</h3></div><span className="count-pill">{teams.length} teams</span></div><div className="inline-form team-add-form"><input value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="Team name" /><input value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} type="email" placeholder="Manager email" /><input value={sleeperUsername} onChange={(e) => setSleeperUsername(e.target.value)} placeholder="Sleeper username, display name, or user ID (optional)" /><button className="primary" onClick={addTeam}><Plus size={15} /> Add team</button></div><div className="team-admin-list">{teams.map((team) => <div className="team-admin-row" key={team.id}><div className="team-admin-id"><div className="avatar">{team.name.slice(0, 1)}</div><span><b>{team.name}</b><small>{team.ownerEmail}</small></span></div><input aria-label="Sleeper username, display name, or user ID" placeholder="Sleeper username, display name, or user ID" defaultValue={team.sleeperUsername ?? ""} onBlur={(e) => e.target.value !== (team.sleeperUsername ?? "") && updateTeam(team, { sleeperUsername: e.target.value, sleeperUserId: "" })} /><label className="max-pf">Max PF<input type="number" min="0" defaultValue={team.maxPF || ""} onBlur={(e) => Number(e.target.value) !== team.maxPF && updateTeam(team, { maxPF: Number(e.target.value) })} /></label><label className="check-label"><input type="checkbox" checked={team.isPlayoffTeam} onChange={(e) => updateTeam(team, { isPlayoffTeam: e.target.checked })} /> Playoff team</label><button className="quiet-button" onClick={() => renameTeam(team)}>Rename</button><button className="quiet-button" onClick={() => setSelectedRosterId(selectedRosterId === team.id ? "" : team.id)}>{selectedRosterId === team.id ? "Close roster" : "Manage roster"}</button><button className="quiet-button" onClick={() => assignPicks([team])}>Assign picks</button><button className="icon-danger" aria-label="Remove team" onClick={() => removeTeam(team)}><Trash2 size={15} /></button></div>)}</div></section>
     {selectedRoster && <section className="panel"><div className="panel-heading"><div><p className="eyebrow">COMMISSIONER ROSTER OVERRIDE</p><h3>{selectedRoster.name}</h3></div><button className="quiet-button" onClick={() => setSelectedRosterId("")}>Close</button></div><TeamView key={selectedRoster.id} league={league} teams={teams} team={selectedRoster} ownerTeam={null} commissioner={true} allowTeamSelection={false} run={run} /></section>}
     <section className="panel">
-      <div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>Draft pick ownership</h3></div><Award size={19} className="muted-icon" /></div>
+      <div className="panel-heading"><div><p className="eyebrow">ROOKIE DRAFT</p><h3>Draft pick ownership</h3></div><button type="button" className="quiet-button" disabled={!teams.length} onClick={() => assignPicks(teams)}>Assign all {league.season} picks</button></div>
+      <p className="table-note">Change an owner to move a pick. Moves update the draft board and turn order; used picks and the pick on the block are locked until the draft is reset.</p>
       {allPicks.length ? allPicks.map((pick) => {
         const ownerId = teams.find((team) => team.picks.some((item) =>
           item.season === pick.season && item.round === pick.round &&

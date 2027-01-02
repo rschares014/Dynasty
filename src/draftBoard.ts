@@ -24,6 +24,30 @@ export const rookieDraftPicks = (teams: Team[], season: number, round: number, l
   });
 };
 
+// Returns the saved turn order to write after a pick change, or null if it is unaffected.
+export const pickOrderAfterChange = (before: Team[], after: Team[], league: League, draft: DraftState) => {
+  const slots = (teams: Team[], round: number) =>
+    rookieDraftPicks(teams, league.season, round, league).map((pick) => `${pick.originalTeamId}:${pick.ownerTeamId}`);
+  const nominated = draft.auction?.kind === "rookie" ? 1 : 0;
+  for (let round = 1; round <= (draft.rookieComplete ? 3 : draft.round); round += 1) {
+    const previous = slots(before, round);
+    const next = slots(after, round);
+    const used = draft.rookieComplete || round < draft.round
+      ? Math.max(previous.length, next.length)
+      : (draft.currentPickIndex ?? 0) + nominated;
+    if (previous.slice(0, used).join() !== next.slice(0, used).join()) {
+      throw new Error("That pick has already been used or is on the block. Reset the draft to change it.");
+    }
+  }
+  const saved = draft.pickOrder ?? [];
+  if (draft.rookieComplete || !saved.length) return null;
+  const previous = rookieDraftPicks(before, league.season, draft.round, league);
+  const next = rookieDraftPicks(after, league.season, draft.round, league);
+  if (previous.length !== next.length || saved.length !== next.length) return next.map((pick) => pick.ownerTeamId);
+  return saved.map((ownerId, index) =>
+    previous[index].ownerTeamId === next[index].ownerTeamId ? ownerId : next[index].ownerTeamId);
+};
+
 export const rookieDraftBoard = (teams: Team[], league: League, draft: DraftState) =>
   [1, 2, 3].map((round) => {
     const picks = rookieDraftPicks(teams, league.season, round, league);
